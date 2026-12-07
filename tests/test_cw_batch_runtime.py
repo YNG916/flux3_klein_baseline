@@ -61,9 +61,9 @@ def test_fresh_plan_requires_explicit_permission_and_never_uses_foreign_checkpoi
     with pytest.raises(ValueError, match="No complete checkpoint"):
         create_plan("exp", "start", plan_path)
     assert not plan_path.exists()
-    plan = create_plan("exp", "start", plan_path, allow_fresh=True)
+    plan = create_plan("exp", "start", plan_path, allow_fresh=True, stop_at=10)
     assert plan["start_step"] == 0 and plan["resume"] is None
-    assert plan["target_updates"] == 20
+    assert plan["target_updates"] == 20 and plan["stop_at"] == 10
     foreign = tmp_path / "training/attempt/step/metadata.json"
     foreign.parent.mkdir(parents=True)
     write_json(foreign, {"complete": True, "contract": {}})

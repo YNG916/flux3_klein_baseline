@@ -30,6 +30,8 @@ case "$command" in
     shift
     experiment="${1:?Frozen experiment name required}"
     acceptance="$(realpath -e -- "${2:?Matching four-GPU validation.json required}")"
+    milestone=()
+    if [[ -n "${3:-}" ]]; then milestone=(--stop-at "$3"); fi
     [[ "$experiment" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || exit 2
     run_root="$repo_root/artifacts/cw_v2/experiments/$experiment"
     [[ -d "$run_root/reports" ]] || { echo "Run ./mvwd cw init first" >&2; exit 2; }
@@ -51,7 +53,7 @@ case "$command" in
     export PYTHONPATH="$repo_root/vendor/flux3/src:$repo_root${PYTHONPATH:+:$PYTHONPATH}"
     export PYTHONUNBUFFERED=1
     "$CW_PYTHON" -m tools.cw_batch_runtime plan "$experiment" "$attempt" \
-      --allow-fresh --allocation "$job_id" --acceptance "$acceptance" --output "$control/plan.json"
+      --allow-fresh --allocation "$job_id" --acceptance "$acceptance" --output "$control/plan.json" "${milestone[@]}"
 
     printf 'Stop request path %s\n' "$stop_file"
     # Poll the immutable end timestamp so the background timer exits within a minute of cleanup.

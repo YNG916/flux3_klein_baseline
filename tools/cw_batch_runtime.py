@@ -44,7 +44,13 @@ def verify_checkpoint(path, contract):
 
 
 def create_plan(
-    experiment, attempt, output, allow_fresh=False, allocation=None, acceptance=None
+    experiment,
+    attempt,
+    output,
+    allow_fresh=False,
+    allocation=None,
+    acceptance=None,
+    stop_at=None,
 ):
     from cw_diffusion.workflow import config_at, open_group_cache
     from cw_diffusion.checkpoint import training_contract
@@ -101,6 +107,10 @@ def create_plan(
         p / "training" / attempt
     ).exists():
         raise FileExistsError("Attempt exists; never overwrite an earlier run")
+    if stop_at is not None and not 0 <= step < stop_at < budget:
+        raise ValueError(
+            "Milestone must be ahead of the checkpoint and below the full budget"
+        )
     plan = dict(
         schema="cw-full-training-plan-v2",
         experiment=experiment,
@@ -109,6 +119,7 @@ def create_plan(
         resume=resume,
         start_step=step,
         target_updates=budget,
+        stop_at=stop_at,
         contract=contract,
         training_complete=step >= budget,
         acceptance_sha256=file_hash(acceptance) if acceptance is not None else None,
@@ -125,7 +136,7 @@ def create_plan(
         raise FileExistsError("Plan already exists")
     write_json(output, plan)
     print(
-        f"resume_step={step} full_budget={budget}",
+        f"resume_step={step} stop_at={stop_at} full_budget={budget}",
         flush=True,
     )
     return plan
@@ -180,6 +191,8 @@ def run(plan_path, stop_file):
         ]
         if plan["resume"] is not None:
             sys.argv.extend(("--resume", plan["resume"]))
+        if plan["stop_at"] is not None:
+            sys.argv.extend(("--stop-at", str(plan["stop_at"])))
         native_main()
     finally:
         sys.argv = argv
@@ -216,6 +229,7 @@ def main():
     a.add_argument("--output", required=True)
     a.add_argument("--allow-fresh", action="store_true")
     a.add_argument("--allocation")
+    a.add_argument("--stop-at", type=int)
     a.add_argument("--acceptance", help="Matching four-GPU validation.json")
     a = sub.add_parser("run")
     a.add_argument("--plan", required=True)
@@ -229,6 +243,7 @@ def main():
             args.allow_fresh,
             args.allocation,
             args.acceptance,
+            args.stop_at,
         )
     else:
         run(args.plan, args.stop_file)
