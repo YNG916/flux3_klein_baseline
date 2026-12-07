@@ -79,10 +79,6 @@ def latest_launch(root):
 def start(args):
     node = compute_node(args.job_id)
     current = socket.gethostname().split(".")[0]
-    if node != current:
-        raise RuntimeError(
-            f"Run this command inside allocation {args.job_id} on {node}; current host is {current}"
-        )
     root = experiment_path(args.experiment)
     if root.exists():
         config_at(args.experiment)
@@ -111,12 +107,13 @@ def start(args):
         ).returncode
         == 0
     ):
-        print(f"Existing tmux session {args.experiment} on {node}.")
+        print(f"Existing tmux session {args.experiment} on {current}.")
         return
     record = {
         "experiment": args.experiment,
         "job_id": args.job_id,
         "node": node,
+        "tmux_host": current,
         "tmux_socket": tmux_socket,
         "tmux_session": args.experiment,
         "log": str(logfile),
@@ -151,7 +148,7 @@ def start(args):
         write_json(path, {**record, "status": "launch_failed", "ended_utc": utc_now()})
         raise
     print(
-        f"Detached tmux session {args.experiment} on {node}, allocation {args.job_id}"
+        f"Detached tmux session {args.experiment} on {current}; GPU allocation {args.job_id} on {node}"
     )
     print(f"Log {logfile}")
 
@@ -178,8 +175,8 @@ def worker(receipt):
         sys.stderr.reconfigure(line_buffering=True)
         status = "failed"
         try:
-            if compute_node(record["job_id"]) != socket.gethostname().split(".")[0]:
-                raise RuntimeError("The controller must run on its allocation node")
+            if compute_node(record["job_id"]) != record["node"]:
+                raise RuntimeError("GPU allocation node changed after tmux launch")
             root, config = config_at(record["experiment"])
             if file_hash(root / "manifest.json") != record["training_manifest_sha256"]:
                 raise ValueError("Frozen experiment manifest changed after tmux launch")
@@ -289,7 +286,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     launch = sub.add_parser(
-        "start", help="Start or resume in a detached tmux on the allocation node"
+        "start",
+        help="Start or resume in local detached tmux using the supplied GPU allocation",
     )
     launch.add_argument("job_id")
     launch.add_argument("experiment")

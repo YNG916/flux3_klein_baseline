@@ -1,14 +1,14 @@
 # CW v2 实验运行手册
 
-在已分配的单节点四卡 H100 交互 shell 中进入仓库。新实验和续跑使用同一个命令。
+在登录节点或交互 GPU 节点进入仓库。新实验和续跑使用同一个命令，传入已分配的单节点四卡 H100 任务 ID。
 
 ```bash
-./mvwd cw run start "$SLURM_JOB_ID" 20261207_cwv2_full10ep_4h100_v1
+./mvwd cw run start JOB_ID 20261207_cwv2_full10ep_4h100_v1
 ```
 
 首次启动时，入口冻结实验配置并检查监督缓存。续跑时使用**原实验名**，恢复最近完整 checkpoint 的模型、optimizer、数据游标和各 rank RNG。默认配方为 `configs/cw/full.json`。首次使用其他配方时带上 `--config PATH`。已有实验使用冻结的配方，CUDA 验收通过后才启动训练。
 
-入口在交互节点创建 detached tmux 会话，启动命令立即返回。保留 Slurm allocation 至预期结束时间。直接在计算节点的 tmux 里运行可承受终端断开，节点墙时结束时由完整 checkpoint 接力。到达新 allocation 后使用原实验名和新的任务 ID 运行同一条命令。 从节点外脚本发起时，`slurm/cw_tmux_keeper.sh` 可作为 CPU-only Slurm step 的主进程，持续持有 GPU 节点上的 tmux。
+入口在执行命令的节点创建 detached tmux 会话，随后立即返回。常规使用可把 tmux 留在登录节点。训练、生成和 GPU 评估通过 `srun --jobid` 使用指定的交互 GPU allocation。保留该 allocation 至预期结束时间。取得新 allocation 后使用原实验名和新的任务 ID 运行同一条命令。
 
 ## 查看与控制
 
@@ -19,7 +19,7 @@
 ./mvwd cw run logs 20261207_cwv2_full10ep_4h100_v1 --lines 40
 ```
 
-在会话所在节点可用 `tmux -L "cw-$SLURM_JOB_ID" attach -t EXPERIMENT` 查看控制会话，按 `Ctrl-b d` 脱离。实际训练和生成日志保存在磁盘。需要手动提前停训时，将控制日志显示的 `STOP_REQUESTED` 路径作为空文件创建。训练会在同步 optimizer 边界保存。分配时限将到时，交互启动器会提前请求同样的保存和停止。
+在会话所在节点可用 `tmux -L cw-JOB_ID attach -t EXPERIMENT` 查看控制会话，按 `Ctrl-b d` 脱离。实际训练和生成日志保存在磁盘。需要手动提前停训时，将控制日志显示的 `STOP_REQUESTED` 路径作为空文件创建。训练会在同步 optimizer 边界保存。分配时限将到时，交互启动器会提前请求同样的保存和停止。
 
 ## 固定评估节点
 

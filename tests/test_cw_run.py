@@ -42,3 +42,31 @@ def test_acceptance_reuse_requires_the_dense_test_and_exact_recipe():
     assert not acceptance_matches(
         report, {**manifest, "recipe_sha256": "other"}, config
     )
+
+
+def test_login_host_can_launch_tmux_for_another_gpu_node(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from flux_mvwd.common import read_json
+
+    root = tmp_path / "run"
+    for folder in ("reports", "logs"):
+        (root / folder).mkdir(parents=True, exist_ok=True)
+    (root / "manifest.json").write_text("{}")
+    recipe = tmp_path / "recipe.json"
+    recipe.write_text("{}")
+    monkeypatch.setattr(cw_run, "EXPERIMENTS", tmp_path)
+    monkeypatch.setattr(cw_run, "compute_node", lambda _: "gpu123")
+    monkeypatch.setattr(cw_run.socket, "gethostname", lambda: "login456")
+    monkeypatch.setattr(cw_run, "config_at", lambda _: (root, {}))
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        return SimpleNamespace(returncode=1 if "has-session" in argv else 0)
+
+    monkeypatch.setattr(cw_run.subprocess, "run", fake_run)
+    cw_run.start(SimpleNamespace(job_id="19", experiment="run", config=recipe))
+    record = read_json(next((root / "reports" / "launches").glob("*.json")))
+    assert record["node"] == "gpu123"
+    assert record["tmux_host"] == "login456"
+    assert "new-session" in calls[-1] and "-d" in calls[-1]
