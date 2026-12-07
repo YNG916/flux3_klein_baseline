@@ -10,7 +10,7 @@
 #SBATCH --time=2-00:00:00
 #SBATCH --signal=B:USR1@2700
 #SBATCH --no-requeue
-#SBATCH --output=artifacts/cw/slurm-%j.log
+#SBATCH --output=artifacts/cw_v2/slurm-%j.log
 set -euo pipefail
 : "${SLURM_JOB_ID:?Submit using sbatch}"
 repo_root="${SLURM_SUBMIT_DIR:?Submit from repository root}"
@@ -43,7 +43,7 @@ export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-9.0}"
 export MAX_JOBS=8 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
 export PYTHONPATH="$repo_root/vendor/flux3/src:$repo_root${PYTHONPATH:+:$PYTHONPATH}"
 export SLURM_EXPORT_ENV=ALL
-run_root="$repo_root/artifacts/cw/experiments/$experiment"
+run_root="$repo_root/artifacts/cw_v2/experiments/$experiment"
 [[ -d "$run_root/reports" ]] || exit 2
 # One batch writer per training trajectory. Never overlap two resumes.
 exec 9> "$run_root/.batch-training.lock"

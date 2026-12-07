@@ -3,7 +3,7 @@ import torch
 from cw_diffusion.config import WorldConfig
 from cw_diffusion.world import WorldState, WorldEncoder
 from cw_diffusion.rendering import GaussianWorld
-from cw_diffusion.feedback import CanonicalFeedback
+from cw_diffusion.feedback import CanonicalFeedback, SharedWorldUpdater
 from cw_diffusion.native import CanonicalDiT, SceneContext
 from cw_diffusion.mvs import NoiseAwareMVS
 
@@ -47,9 +47,10 @@ def state():
 def test_cross_view_gradient_and_zero_initialization():
     torch.manual_seed(3)
     m = CanonicalFeedback(cfg(), 16)
+    updater = SharedWorldUpdater(cfg())
     x = torch.randn(3, 4, 16, requires_grad=True)
     K, T = scene()
-    y, s, aux = m(x, state(), K, T, (2, 2), torch.tensor(0.2))
+    y, s, aux = m(x, state(), K, T, (2, 2), torch.tensor(0.2), updater)
     torch.testing.assert_close(y, x, atol=0, rtol=0)
     y.square().mean().backward()
     assert m.out.weight.grad.abs().sum() > 0
@@ -57,15 +58,27 @@ def test_cross_view_gradient_and_zero_initialization():
     x.grad = None
     with torch.no_grad():
         m.out.weight.normal_(std=0.05)
-    y, s, aux = m(x, state(), K, T, (2, 2), torch.tensor(0.2))
+    y, s, aux = m(x, state(), K, T, (2, 2), torch.tensor(0.2), updater)
+    # First round reads the prior. After a nonzero write, the second round
+    # can use another camera's previous observation.
+    with torch.no_grad():
+        updater.candidate[-1].weight.normal_(std=0.1)
+    _, s, _ = m(
+        x, state(), K, T, (2, 2), torch.tensor(0.2), updater, write_views=(1, 2)
+    )
+    y, s, _ = m(x, s, K, T, (2, 2), torch.tensor(0.2), updater, write_views=(1, 2))
     y[0].square().mean().backward()
     assert x.grad[1:].abs().sum() > 0
     assert torch.isfinite(x.grad).all()
-    assert s.loo_features.shape == (3, 2, 8) and s.detached().loo_features is not None
+    assert (
+        s.geometry.features.shape == (2, 8)
+        and s.detached().appearance_confidence is not None
+    )
 
 
 def test_no_coverage_feedback_exact_identity_and_memory_finite():
     m = CanonicalFeedback(cfg(), 16)
+    updater = SharedWorldUpdater(cfg())
     with torch.no_grad():
         m.out.weight.normal_(std=0.1)
     s = state()
@@ -73,7 +86,7 @@ def test_no_coverage_feedback_exact_identity_and_memory_finite():
     s.prior_means = s.geometry.means
     x = torch.randn(3, 4, 16)
     K, T = scene()
-    y, s, aux = m(x, s, K, T, (2, 2), torch.tensor(0.9))
+    y, s, aux = m(x, s, K, T, (2, 2), torch.tensor(0.9), updater)
     torch.testing.assert_close(y, x, atol=0, rtol=0)
     assert torch.isfinite(s.geometry.features).all()
     assert not aux["mvs_confidence"].any()

@@ -43,12 +43,20 @@ def main():
     a.add_argument("--resume")
     a.add_argument("--initialize-from")
     a.add_argument("--max-updates", type=int)
+    a.add_argument(
+        "--stop-at",
+        type=int,
+        help="Save an interrupted checkpoint without changing the full budget",
+    )
     a = sub.add_parser(
         "infer", help="Explicit synchronous three-camera generation; GT-free"
     )
     a.add_argument("experiment")
     a.add_argument("name")
     a.add_argument("--checkpoint", required=True)
+    a.add_argument(
+        "--selection", help="Pinned metadata-only episode selection for a diagnostic"
+    )
     a.add_argument("--split", choices=["train", "val", "test"], default="test")
     a.add_argument("--seed", type=int, default=42)
     a.add_argument(
@@ -171,6 +179,7 @@ def main():
                 args.resume,
                 args.initialize_from,
                 args.max_updates,
+                args.stop_at,
             )
         elif args.command == "infer":
             from .inference import infer
@@ -183,6 +192,7 @@ def main():
                 args.seed,
                 args.max_episodes,
                 args.resume_predictions,
+                args.selection,
             )
         elif args.command == "review":
             from tools.visualizations import export_comparisons
@@ -195,7 +205,7 @@ def main():
                 if (
                     not m.get("complete")
                     or m.get("ground_truth_loaded") is not False
-                    or m.get("method") != "BEV-Grounded-Canonical-World-Diffusion"
+                    or m.get("method") != "BEV-Grounded-Canonical-World-Diffusion-v2"
                 ):
                     raise ValueError("Require completed GT-free canonical predictions")
             python = ROOT.parent.parent / "envs/mvwd-metrics/bin/python"

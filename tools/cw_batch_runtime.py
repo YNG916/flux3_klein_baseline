@@ -53,26 +53,29 @@ def verify_checkpoint(path, contract):
 
 
 def create_plan(experiment, attempt, output):
-    from cw_diffusion.workflow import config_at
+    from cw_diffusion.workflow import config_at, open_group_cache
     from cw_diffusion.checkpoint import source_identity, environment_identity
 
     if Path(attempt).name != attempt or attempt in (".", ".."):
         raise ValueError("Simple unique attempt name required")
     p, c = config_at(experiment)
-    caches = {s: read_json(p / "cache" / s / "manifest.json") for s in ("train", "val")}
-    if any(not m.get("complete") or not m.get("full_split") for m in caches.values()):
+    caches = {s: open_group_cache(p, c, s) for s in ("train", "val")}
+    if any(
+        not x.meta.get("complete") or not x.meta.get("full_split")
+        for x in caches.values()
+    ):
         raise ValueError("Full verified train/val caches required")
     settings = c["training"]
     world, accum = settings["world_size"], settings["accumulation"]
-    groups = caches["train"]["groups"]
+    groups = len(caches["train"])
     padded = math.ceil(groups / (world * accum)) * world * accum
     budget = settings["epochs"] * (padded // (world * accum))
     contract = dict(
         sources=source_identity(),
         environment=environment_identity(),
         config_sha256=file_hash(p / "config.json"),
-        train_cache_sha256=file_hash(p / "cache/train/manifest.json"),
-        val_cache_sha256=file_hash(p / "cache/val/manifest.json"),
+        train_cache_sha256=file_hash(caches["train"].root / "manifest.json"),
+        val_cache_sha256=file_hash(caches["val"].root / "manifest.json"),
         world_size=world,
         accumulation=accum,
         groups=groups,

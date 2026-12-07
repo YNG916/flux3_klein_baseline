@@ -16,13 +16,100 @@ class GaussianWorld:
 
 
 @dataclass
+class SplatCorrespondence:
+    """Foreground alpha-compositing weights before per-pixel normalization."""
+
+    camera: torch.Tensor
+    pixel: torch.Tensor
+    gaussian: torch.Tensor
+    weight: torch.Tensor
+
+    def lift(self, values, n_gaussians):
+        """[V,P,C] -> [V,N,C] without materializing Gaussian-by-pixel features."""
+        n_views, n_pixels, channels = values.shape
+        matrix = torch.sparse_coo_tensor(
+            torch.stack(
+                (
+                    self.camera * n_gaussians + self.gaussian,
+                    self.camera * n_pixels + self.pixel,
+                )
+            ),
+            self.weight,
+            (n_views * n_gaussians, n_views * n_pixels),
+        ).coalesce()
+        return torch.sparse.mm(matrix, values.reshape(-1, channels)).reshape(
+            n_views, n_gaussians, channels
+        )
+
+
+@dataclass
 class Render:
     features: torch.Tensor  # [V,C,H,W], normalized conditional on coverage
     depth: torch.Tensor  # expected CV z, not ray length
     alpha: torch.Tensor
+    correspondence: SplatCorrespondence | None = None
 
 
-def render(world, K, c2w, height, width, backend="gsplat", near=0.1, far=15.0):
+@torch.no_grad()
+def _cuda_correspondence(meta):
+    """Use exactly the rasterizer's accepted ray intersections and depth order."""
+    from gsplat import rasterize_to_indices_in_range
+
+    width, height, tile = (meta[k] for k in ("width", "height", "tile_size"))
+    means, conics, opacity = (
+        meta[k].detach() for k in ("means2d", "conics", "opacities")
+    )
+    n_views = means.shape[0]
+    gaussian, pixel, camera = rasterize_to_indices_in_range(
+        0,
+        len(meta["flatten_ids"]) // (tile * tile) + 1,
+        means.new_ones((n_views, height, width)),
+        means,
+        conics,
+        opacity,
+        width,
+        height,
+        tile,
+        meta["isect_offsets"],
+        meta["flatten_ids"],
+    )
+    if not gaussian.numel():
+        return SplatCorrespondence(camera, pixel, gaussian, means.new_empty(0))
+    ray = camera * (height * width) + pixel
+    order = ray.argsort(stable=True)
+    camera, pixel, gaussian, ray = (x[order] for x in (camera, pixel, gaussian, ray))
+    coords = torch.stack((pixel % width, pixel // width), -1) + 0.5
+    dx, dy = (coords - means[camera, gaussian]).unbind(-1)
+    a, b, c = conics[camera, gaussian].unbind(-1)
+    exponent = 0.5 * (a * dx.square() + c * dy.square()) + b * dx * dy
+    alpha = (opacity[camera, gaussian] * (-exponent).exp()).clamp_max(0.999)
+    # Within each ray the CUDA kernel emits front-to-back in the tile's sorted order.
+    # FP64 prefix avoids cross-ray cancellation when subtracting segment prefixes.
+    prefix = torch.cat(
+        (
+            alpha.new_zeros(1, dtype=torch.float64),
+            torch.log1p(-alpha.double()).cumsum(0),
+        )
+    )[:-1]
+    i = torch.arange(len(ray), device=ray.device)
+    first = torch.cat((torch.ones_like(ray[:1], dtype=torch.bool), ray[1:] != ray[:-1]))
+    start = torch.where(first, i, 0).cummax(0).values
+    weight = ((prefix - prefix[start]).exp() * alpha).float()
+    return SplatCorrespondence(camera, pixel, gaussian, weight)
+
+
+def render(
+    world,
+    K,
+    c2w,
+    height,
+    width,
+    backend="gsplat",
+    near=0.1,
+    far=15.0,
+    *,
+    correspondence=False,
+):
     if backend == "gsplat":
         if world.means.device.type != "cuda":
             raise ValueError(
@@ -34,7 +121,7 @@ def render(world, K, c2w, height, width, backend="gsplat", near=0.1, far=15.0):
             raise RuntimeError(
                 "Install pinned requirements-cw.txt in the separate CW environment"
             ) from e
-        out, alpha, _ = rasterization(
+        out, alpha, meta = rasterization(
             means=world.means.float(),
             quats=world.quats.float(),
             scales=world.scales.float(),
@@ -47,7 +134,7 @@ def render(world, K, c2w, height, width, backend="gsplat", near=0.1, far=15.0):
             near_plane=near,
             far_plane=far,
             render_mode="RGB+ED",
-            packed=True,
+            packed=not correspondence,
             rasterize_mode="classic",
             channel_chunk=32,
         )
@@ -56,6 +143,7 @@ def render(world, K, c2w, height, width, backend="gsplat", near=0.1, far=15.0):
             out[..., :-1].permute(0, 3, 1, 2) / a.clamp_min(1e-6),
             out[..., -1][:, None],
             a,
+            _cuda_correspondence(meta) if correspondence else None,
         )
     if backend != "reference":
         raise ValueError("Unknown renderer")
@@ -66,6 +154,7 @@ def render(world, K, c2w, height, width, backend="gsplat", near=0.1, far=15.0):
     outputs = []
     depths = []
     alphas = []
+    interactions = []
     R = quaternion_matrix(world.quats)
     cov = R @ torch.diag_embed(world.scales.square()) @ R.transpose(-1, -2)
     y, x = torch.meshgrid(
@@ -74,7 +163,7 @@ def render(world, K, c2w, height, width, backend="gsplat", near=0.1, far=15.0):
         indexing="ij",
     )
     pixels = torch.stack((x, y), -1)
-    for k, t in zip(K, c2w):
+    for camera, (k, t) in enumerate(zip(K, c2w)):
         view = torch.linalg.inv(t)
         means = transform(world.means, view)
         z = means[:, 2]
@@ -125,6 +214,29 @@ def render(world, K, c2w, height, width, backend="gsplat", near=0.1, far=15.0):
         outputs.append(torch.einsum("nhw,nc->chw", weight, world.features[order]) / den)
         depths.append((weight * z[order, None, None]).sum(0) / den)
         alphas.append(alpha)
+        if correspondence:
+            index, y_idx, x_idx = weight.detach().nonzero(as_tuple=True)
+            interactions.append(
+                SplatCorrespondence(
+                    torch.full_like(index, camera),
+                    y_idx * width + x_idx,
+                    order[index],
+                    weight.detach()[index, y_idx, x_idx],
+                )
+            )
+    sparse = (
+        SplatCorrespondence(
+            *(
+                torch.cat([getattr(m, k) for m in interactions])
+                for k in SplatCorrespondence.__dataclass_fields__
+            )
+        )
+        if correspondence
+        else None
+    )
     return Render(
-        torch.stack(outputs), torch.stack(depths)[:, None], torch.stack(alphas)[:, None]
+        torch.stack(outputs),
+        torch.stack(depths)[:, None],
+        torch.stack(alphas)[:, None],
+        sparse,
     )

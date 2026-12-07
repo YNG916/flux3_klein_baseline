@@ -19,6 +19,7 @@ class CanonicalLoss(nn.Module):
         self.cfg = cfg
         self.semantic = nn.Linear(cfg.feature_dim, cfg.semantic_classes)
         self.rgb = nn.Linear(cfg.feature_dim, 3)
+        self.teacher_readout = nn.Linear(cfg.feature_dim, cfg.feature_dim, bias=False)
         # Frozen orthogonal distillation target prevents jointly collapsing auxiliary heads.
         generator = torch.Generator().manual_seed(121)
         q, _ = torch.linalg.qr(
@@ -280,17 +281,19 @@ class CanonicalLoss(nn.Module):
             losses.append(torch.cat(chunks).mean())
         return torch.stack(losses).mean() if losses else world.means.sum() * 0
 
-    def appearance(self, aux, target, pred, mapping):
+    def appearance(self, aux, target, pred, mapping, held_out=None):
         features = aux["shared_features"]
         v, c, h, w = features.shape
         teacher = target["teacher"].float() @ self.teacher_projection
         teacher = F.normalize(teacher, dim=-1).transpose(1, 2).reshape(v, c, h, w)
         coverage = aux["alpha"][:, 0] > 0.05
-        losses = {
-            "appearance_distill": masked_mean(
-                1 - F.cosine_similarity(features, teacher, dim=1), coverage
-            )
-        }
+        projected = self.teacher_readout(features.permute(0, 2, 3, 1)).permute(
+            0, 3, 1, 2
+        )
+        error = 1 - F.cosine_similarity(projected, teacher, dim=1)
+        losses = {"appearance_distill": masked_mean(error, coverage)}
+        if held_out is not None:
+            losses["heldout_world"] = masked_mean(error[held_out], coverage[held_out])
         # Compute surface correspondences using actual depth-camera geometry, then sample RGB-feature planes.
         # Small modality pose differences are registered explicitly rather than assuming co-location.
         source = F.normalize(aux["features"], dim=1)
@@ -428,6 +431,7 @@ class CanonicalLoss(nn.Module):
             "coarse_rgb": 0.1,
             "view_semantic": 0.1,
             "appearance_distill": 0.1,
+            "heldout_world": 0.1,
             "surface": 0.1,
             "instance_discrimination": 0.05,
             "mvs_depth": 0.1,

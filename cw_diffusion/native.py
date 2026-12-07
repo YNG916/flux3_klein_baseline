@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
-from .feedback import CanonicalFeedback
+from .feedback import CanonicalFeedback, SharedWorldUpdater
 from .geometry import resize_intrinsics
 
 
@@ -15,6 +15,7 @@ class SceneContext:
     c2w: torch.Tensor  # [B,3,4,4], scene-local metric coordinates
     target_hw: tuple
     sigma: torch.Tensor  # scalar or [B]
+    write_views: tuple | None = None
 
 
 class CanonicalDiT(nn.Module):
@@ -25,6 +26,7 @@ class CanonicalDiT(nn.Module):
         hidden = backbone.txt_in.out_features
         if max(cfg.injection_blocks) >= len(backbone.single_blocks):
             raise ValueError("Feedback index exceeds native depth")
+        self.updater = SharedWorldUpdater(cfg)
         self.feedback = nn.ModuleDict(
             {str(i): CanonicalFeedback(cfg, hidden) for i in cfg.injection_blocks}
         )
@@ -37,8 +39,9 @@ class CanonicalDiT(nn.Module):
         model = self.backbone
         if model.flow_map:
             raise ValueError("Canonical method requires Base, not distilled flow-map")
-        if packed.num_samples != 3 * len(context.states):
-            raise ValueError("Packed scene triplets differ from memory batch")
+        views = context.K.shape[1]
+        if views < 1 or packed.num_samples != views * len(context.states):
+            raise ValueError("Packed camera streams differ from memory batch")
         fh, fw = context.target_hw[0] // 16, context.target_hw[1] // 16
         if any(b - a != fh * fw for a, b in packed.mode_indices["image"]):
             raise ValueError("Target token shape differs from native 16-pixel packing")
@@ -111,7 +114,7 @@ class CanonicalDiT(nn.Module):
         for index, block in enumerate(model.single_blocks):
             hidden = blockrun(block, hidden, freq, bounds, mods)
             if str(index) in self.feedback:
-                targets = hidden[positions].reshape(len(states), 3, fh * fw, -1)
+                targets = hidden[positions].reshape(len(states), views, fh * fw, -1)
                 updates = []
                 stage = []
                 for b, state in enumerate(states):
@@ -128,6 +131,12 @@ class CanonicalDiT(nn.Module):
                             context.c2w[b].float(),
                             (fh, fw),
                             sigma.float(),
+                            self.updater,
+                            write_views=context.write_views,
+                            refine_geometry=index
+                            == self.cfg.injection_blocks[
+                                max(0, len(self.cfg.injection_blocks) - 2)
+                            ],
                         )
                     updates.append(out.to(hidden))
                     stage.append(diagnostic)

@@ -36,7 +36,30 @@ def validate_renderer(device):
         16,
         20,
         "gsplat",
+        correspondence=True,
     )
+    sparse = actual.correspondence
+    sums = torch.zeros_like(actual.alpha.flatten()).index_add(
+        0, sparse.pixel, sparse.weight
+    )
+    torch.testing.assert_close(sums, actual.alpha.flatten(), atol=2e-5, rtol=2e-5)
+    combined = (
+        cuda_values[-1]
+        .detach()
+        .new_zeros(16 * 20, 8)
+        .index_add(
+            0,
+            sparse.pixel,
+            sparse.weight[:, None] * cuda_values[-1].detach()[sparse.gaussian],
+        )
+    )
+    torch.testing.assert_close(
+        combined, (actual.features * actual.alpha).flatten(2)[0].T, atol=2e-5, rtol=2e-5
+    )
+    observations = cuda_values[-1].new_ones(1, 16 * 20, 4, requires_grad=True)
+    lifted = sparse.lift(observations, 2)
+    lifted.sum().backward()
+    torch.testing.assert_close(observations.grad[0, :, 0], sums, atol=2e-5, rtol=2e-5)
     mask = actual.alpha.detach().cpu() > 0.05
     if not mask.any():
         raise AssertionError("Gaussian oracle has no covered pixels")
@@ -71,6 +94,8 @@ def validate_renderer(device):
         "complete": True,
         "max_absolute_errors": errors,
         "gradients": gradients,
+        "sparse_render_alpha_and_feature_parity": True,
+        "sparse_write_observation_gradient": True,
         "comparison_support": "alpha > .05; matching CUDA alpha cutoff and transmittance termination",
     }
 

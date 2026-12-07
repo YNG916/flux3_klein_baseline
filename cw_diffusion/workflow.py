@@ -9,7 +9,7 @@ from .checkpoint import source_identity, environment_identity, ROOT
 from .config import WorldConfig
 from .data import CanonicalDataset
 
-EXPERIMENTS = ROOT / "artifacts/cw/experiments"
+EXPERIMENTS = ROOT / "artifacts/cw_v2/experiments"
 
 
 def config_at(experiment):
@@ -72,6 +72,33 @@ def initialize(name, config_path):
         raise ValueError(
             "This full-method recipe initializes from the declared completed FLUX baseline"
         )
+    producer = c.get("supervision_cache_experiment")
+    if producer is not None:
+        producer = Path(producer).resolve()
+        producer_meta = read_json(producer / "manifest.json")
+        if producer_meta["schema"] != "cw-experiment-v1":
+            raise ValueError(
+                "Explicit cache bridge expects the completed CW v1 producer"
+            )
+        if producer_meta["baseline_config_sha256"] != file_hash(
+            baseline / "config.json"
+        ):
+            raise ValueError(
+                "Prior supervision cache used different baseline conditions"
+            )
+        for path in ("cw_diffusion/data.py", "cw_diffusion/storage.py"):
+            if file_hash(ROOT / path) != producer_meta["sources"][path]:
+                raise ValueError("Cache payload interpretation changed: " + path)
+        c["supervision_cache_experiment"] = str(producer)
+        c["supervision_cache_contract"] = {
+            "producer_manifest_sha256": file_hash(producer / "manifest.json"),
+            "splits": {
+                split: file_hash(producer / "cache" / split / "manifest.json")
+                for split in ("train", "val")
+            },
+        }
+        for split in ("train", "val"):
+            open_group_cache(None, c, split)
     p = EXPERIMENTS / name
     p.mkdir(parents=True, exist_ok=False)
     for d in [
@@ -101,7 +128,7 @@ def initialize(name, config_path):
     write_json(
         p / "manifest.json",
         {
-            "schema": "cw-experiment-v1",
+            "schema": "cw-experiment-v2",
             "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "sources": sources,
             "config_sha256": file_hash(p / "config.json"),
@@ -180,10 +207,10 @@ def tensor_tree(value):
 
 
 class GroupCache(torch.utils.data.Dataset):
-    def __init__(self, root, baseline):
+    def __init__(self, root, baseline, producer_sources=None):
         self.root = Path(root)
         self.meta = read_json(self.root / "manifest.json")
-        if self.meta.get("source") != source_identity():
+        if self.meta.get("source") != (producer_sources or source_identity()):
             raise ValueError("Group cache source contract changed")
         if not self.meta.get("complete"):
             raise ValueError("Group cache incomplete")
@@ -221,6 +248,33 @@ class GroupCache(torch.utils.data.Dataset):
         sample = restore(sample, static)
         sample["samples"] = [self.native[j] for j in r["native_indices"]]
         return sample
+
+
+def open_group_cache(experiment_root, config, split):
+    producer = config.get("supervision_cache_experiment")
+    if not producer:
+        return GroupCache(
+            experiment_root / "cache" / split, config["baseline_experiment"]
+        )
+    prior = Path(producer)
+    contract = config["supervision_cache_contract"]
+    if file_hash(prior / "manifest.json") != contract["producer_manifest_sha256"]:
+        raise ValueError("Frozen supervision cache producer changed")
+    sources = read_json(prior / "manifest.json")["sources"]
+    for path in ("cw_diffusion/data.py", "cw_diffusion/storage.py"):
+        if file_hash(ROOT / path) != sources[path]:
+            raise ValueError(
+                "Frozen supervision payload interpretation differs: " + path
+            )
+    cache = prior / "cache" / split
+    if file_hash(cache / "manifest.json") != contract["splits"][split]:
+        raise ValueError("Frozen supervision cache split changed")
+    data = GroupCache(cache, config["baseline_experiment"], sources)
+    if data.meta["split"] != split or not data.meta.get("full_split"):
+        raise ValueError(
+            "Imported supervision cache must cover the entire pinned split"
+        )
+    return data
 
 
 def load_teacher(device):

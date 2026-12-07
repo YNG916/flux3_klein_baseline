@@ -24,7 +24,13 @@
     "unroll_steps": 2,
     "checkpoint_blocks": true,
     "seed": 42,
-    "min_height": -4.0
+    "min_height": -4.0,
+    "memory_residual_rms": 0.75,
+    "read_residual_fraction": 0.1,
+    "geometry_ridge": 0.05,
+    "burn_in_steps": 4,
+    "sampler_steps": 50,
+    "held_out_probability": 0.5
   },
   "training": {
     "stage": "joint",
@@ -38,5 +44,6 @@
     "backbone_learning_rate": 1e-05,
     "backbone_warmup_updates": 500,
     "world_size": 4
-  }
+  },
+  "supervision_cache_experiment": "/hfs2/work/workspace/scratch/ka_wq8392-multiview/baselines/flux3_klein/artifacts/cw/experiments/20261117_cw_full10ep_4h100_v1"
 }

@@ -22,7 +22,10 @@ class NoiseAwareMVS(nn.Module):
         outputs = []
         confidences = []
         probabilities = []
-        offsets = torch.linspace(-1, 1, D, device=features.device)
+        # Reserve broad hypotheses even when the current rendered world covers a ray.
+        local_count = min(D, max(1, 2 * D // 3))
+        offsets = torch.linspace(-1, 1, local_count, device=features.device)
+        global_count = D - local_count
         for i in range(v):
             depth = prior_depth[i, 0]
             alpha = prior_alpha[i, 0]
@@ -38,7 +41,14 @@ class NoiseAwareMVS(nn.Module):
                     device=features.device,
                 )
             )[:, None, None].expand(D, h, w)
-            candidates = torch.where(alpha[None] > 0.05, local, global_depth).clamp(
+            anchor = torch.cat(
+                (
+                    local,
+                    global_depth[:: max(1, D // max(1, global_count))][:global_count],
+                ),
+                dim=0,
+            )
+            candidates = torch.where(alpha[None] > 0.05, anchor, global_depth).clamp(
                 self.cfg.near, self.cfg.far
             )
             rays = pixel_rays(K[i], h, w)
@@ -77,16 +87,20 @@ class NoiseAwareMVS(nn.Module):
             average = score / support.clamp_min(1)
             eligible = support > 0
             # Gaussian depth prior, normalized before combining with likelihood.
-            logprior = -0.5 * (offsets[:, None, None] / 0.6).square().expand_as(average)
+            logprior = -0.5 * (
+                candidates / depth.clamp_min(self.cfg.near)[None]
+            ).log().square().clamp_max(2)
             logprior = torch.where(
                 alpha[None] > 0.05, logprior, torch.zeros_like(logprior)
             )
             probability = (
                 (logprior + 8 * average).masked_fill(~eligible, -1e4).softmax(0)
             )
-            entropy = -(probability * probability.clamp_min(1e-8).log()).sum(
-                0
-            ) / math.log(max(D, 2))
+            likelihood = (8 * average).masked_fill(~eligible, -1e4).softmax(0)
+            entropy = (
+                -(likelihood * likelihood.clamp_min(1e-8).log()).sum(0)
+                / eligible.sum(0).float().clamp_min(2).log()
+            )
             contrast = (
                 (
                     average.masked_fill(~eligible, 0).square().sum(0)

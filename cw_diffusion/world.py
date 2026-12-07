@@ -17,7 +17,7 @@ class WorldState:
     prior_means: torch.Tensor
     confidence: torch.Tensor
     age: int = 0
-    loo_features: torch.Tensor | None = None
+    appearance_confidence: torch.Tensor | None = None
 
     def detached(self):
         g = self.geometry
@@ -27,7 +27,9 @@ class WorldState:
             self.prior_means.detach(),
             self.confidence.detach(),
             self.age,
-            None if self.loo_features is None else self.loo_features.detach(),
+            None
+            if self.appearance_confidence is None
+            else self.appearance_confidence.detach(),
         )
 
 

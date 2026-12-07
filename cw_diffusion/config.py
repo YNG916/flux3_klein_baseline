@@ -22,6 +22,12 @@ class WorldConfig:
     unroll_steps: int = 2
     checkpoint_blocks: bool = True
     seed: int = 42
+    memory_residual_rms: float = 0.75
+    read_residual_fraction: float = 0.10
+    geometry_ridge: float = 0.05
+    burn_in_steps: int = 4
+    sampler_steps: int = 50
+    held_out_probability: float = 0.5
 
     def validate(self):
         if self.feature_dim % 8 or self.hidden_dim % 32 or self.feature_dim > 384:
@@ -47,6 +53,14 @@ class WorldConfig:
             sorted(set(self.injection_blocks))
         ) != tuple(self.injection_blocks):
             raise ValueError("Injection blocks must be unique and ordered")
+        if not (
+            0 < self.memory_residual_rms <= 2
+            and 0 < self.read_residual_fraction <= 1
+            and self.geometry_ridge > 0
+            and 0 <= self.held_out_probability <= 1
+            and 0 <= self.burn_in_steps < self.sampler_steps - self.unroll_steps
+        ):
+            raise ValueError("Invalid recurrent world bounds or rollout schedule")
         return self
 
     def to_dict(self):

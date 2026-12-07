@@ -21,6 +21,7 @@ def infer(
     seed=42,
     max_episodes=None,
     resume_predictions=None,
+    selection=None,
 ):
     from accelerate import Accelerator
     from flux3.pipeline import pack, scaled_ids, to_pil
@@ -34,6 +35,30 @@ def infer(
         raise ValueError("Real generation requires an authorized GPU allocation")
     config = read_json(p / "baseline_config.json")
     data = CanonicalDataset(config, split, max_episodes=max_episodes)
+    if selection is not None:
+        if max_episodes is not None:
+            raise ValueError("Selection and max_episodes are mutually exclusive")
+        from flux_mvwd.selection import selected_records
+
+        manifest = read_json(selection)
+        data.data.records = selected_records(
+            manifest,
+            data.data.records,
+            config=config,
+            split=split,
+            split_hash=data.data.split_hash,
+            release=data.data.meta["release_id"],
+        )
+        data.data.by_id = {r["id"]: r for r in data.data.records}
+        data.data.selection_hash = manifest["selection_sha256"]
+        groups_by_episode = {}
+        for group in data.groups:
+            groups_by_episode.setdefault(group["episode_id"], []).append(group)
+        data.groups = [
+            group
+            for record in data.data.records
+            for group in groups_by_episode[record["id"]]
+        ]
     output = (
         Path(resume_predictions).resolve()
         if resume_predictions
@@ -46,7 +71,7 @@ def infer(
     meta = {
         "schema": "flux3-mvwd-predictions-v1",
         "complete": False,
-        "method": "BEV-Grounded-Canonical-World-Diffusion",
+        "method": "BEV-Grounded-Canonical-World-Diffusion-v2",
         "config": config,
         "dataset": data.data.provenance(),
         "base_seed": seed,
@@ -60,7 +85,7 @@ def infer(
         "method_checkpoint_sha256": file_hash(Path(checkpoint) / "metadata.json"),
         "cross_view_exchange": True,
         "generation_mode": "coupled-three-view-separate-native-streams",
-        "memory_scope": "one synchronous frame; separate unconditional/conditional histories",
+        "memory_scope": "one shared appearance state per synchronous frame and CFG branch",
     }
     from .prediction_store import PredictionStore
 
@@ -179,6 +204,7 @@ def infer(
                 checked_text(text, s, cpu=False) for s in prompts
             ]
             current = torch.cat(images)
+            trace = []
             for ti in range(len(schedule) - 1):
                 t = schedule[ti].to(device)
                 delta = float(schedule[ti + 1] - schedule[ti])
@@ -205,7 +231,39 @@ def infer(
                     t,
                 )
                 with torch.autocast("cuda", dtype=torch.bfloat16):
-                    velocity, states, _ = model.dit(packed, context)
+                    velocity, states, aux = model.dit(packed, context)
+                if ti % 5 == 0 or ti == len(schedule) - 2:
+                    for branch, state in enumerate(states):
+                        mem = state.geometry.features
+                        base = state.base_features
+                        ratio = (mem - base).float().square().mean(-1).sqrt() / (
+                            base.float().square().mean(-1).sqrt().clamp_min(0.1)
+                        )
+                        read_ratio = torch.stack(
+                            [x[branch]["max_read_ratio"] for x in aux]
+                        ).max()
+                        trace.append(
+                            dict(
+                                step=ti + 1,
+                                cfg_branch=branch,
+                                max_memory_residual_ratio=float(ratio.max()),
+                                max_read_residual_ratio=float(read_ratio),
+                                velocity_rms=float(
+                                    velocity.float().square().mean().sqrt()
+                                ),
+                            )
+                        )
+                        if (
+                            not torch.isfinite(ratio).all()
+                            or not torch.isfinite(read_ratio)
+                            or float(ratio.max())
+                            > c["world"]["memory_residual_rms"] + 1e-4
+                            or float(read_ratio)
+                            > c["world"]["read_residual_fraction"] + 1e-4
+                        ):
+                            raise FloatingPointError(
+                                "World feedback exceeded its declared amplitude bounds"
+                            )
                 unconditional, conditional = velocity.chunk(2)
                 current = current + delta * (
                     unconditional.float()
@@ -213,6 +271,7 @@ def infer(
                     * (conditional.float() - unconditional.float())
                 )
             stage = store.staging(index, name)
+            write_json(stage / "world_rollout.json", {"group": group, "trace": trace})
             frame_rows = []
             for robot, tokens in enumerate(current.chunk(3)):
                 image = to_pil(vae.decode(tokens, idlist[robot]))
@@ -226,6 +285,8 @@ def infer(
                     "group_robots": [robot],
                     "path": str(relative),
                     "sha256": file_hash(dest),
+                    "world_rollout_path": str(relative.parent / "world_rollout.json"),
+                    "world_rollout_sha256": file_hash(stage / "world_rollout.json"),
                 }
                 write_json(
                     dest.with_suffix(".generation.json"),

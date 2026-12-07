@@ -1,5 +1,7 @@
 """Full coupled method, with native independent streams and shared synchronous-world feedback."""
 
+from dataclasses import replace
+
 import torch
 from torch import nn
 from .world import WorldEncoder
@@ -34,8 +36,47 @@ class CanonicalSystem(nn.Module):
         from flux_mvwd.backend import checked_text
 
         device = condition["bev"].device
-        u = torch.sigmoid(torch.randn((), device=device, generator=generator))
-        t = 16 * u / (1 + 15 * u)
+        from flux3.sampling import timesteps
+
+        schedule = timesteps(self.cfg.sampler_steps, 16.0).to(device)
+        # Sample contiguous windows from the actual Euler schedule. A detached prefix
+        # exposes the trainable suffix to memory that has already received observations.
+        start, prefix = torch.stack(
+            (
+                torch.randint(
+                    0,
+                    self.cfg.sampler_steps
+                    - self.cfg.burn_in_steps
+                    - self.cfg.unroll_steps
+                    + 1,
+                    (),
+                    device=device,
+                    generator=generator,
+                ),
+                torch.randint(
+                    0,
+                    self.cfg.burn_in_steps + 1,
+                    (),
+                    device=device,
+                    generator=generator,
+                ),
+            )
+        ).tolist()
+        t = schedule[start]
+        holdout = (
+            torch.rand((), device=device, generator=generator)
+            < self.cfg.held_out_probability
+        ).item()
+        held_out = (
+            int(
+                torch.randint(
+                    0, len(samples), (), device=device, generator=generator
+                ).item()
+            )
+            if holdout
+            else None
+        )
+        writers = tuple(i for i in range(len(samples)) if i != held_out)
         noise = [
             torch.randn(s["target"][0].shape, device=device, generator=generator)
             for s in samples
@@ -62,7 +103,7 @@ class CanonicalSystem(nn.Module):
         state = pred.state
         flow = []
         diagnostic = None
-        for step in range(self.cfg.unroll_steps):
+        for step in range(prefix + self.cfg.unroll_steps):
             for entry, current in zip(data, x):
                 entry[2] = (current.to(torch.bfloat16), entry[2][1])
             packed = pack(data)
@@ -73,35 +114,81 @@ class CanonicalSystem(nn.Module):
                 condition["c2w"][None],
                 tuple(supervision["rgb"].shape[-2:]),
                 t,
+                write_views=writers,
             )
-            velocity, states, aux = self.dit(packed, context)
-            state = states[0]
-            diagnostic = aux[-1][0]
-            pieces = velocity.split([len(a) for a in x])
-            flow.append(
-                torch.stack(
-                    [
-                        (v.float() - (n - s["target"][0].float())).square().mean()
-                        for v, n, s in zip(pieces, noise, samples)
-                    ]
-                ).mean()
-            )
-            next_t = t * 0.9
-            x = [current + (next_t - t) * v.float() for current, v in zip(x, pieces)]
-            t = next_t
+            with torch.set_grad_enabled(torch.is_grad_enabled() and step >= prefix):
+                velocity, states, aux = self.dit(packed, context)
+                state = states[0]
+                diagnostic = aux[-1][0]
+                mvs_diagnostic = aux[max(0, len(aux) - 2)][0]
+                pieces = velocity.split([len(a) for a in x])
+                if step >= prefix:
+                    per_view = torch.stack(
+                        [
+                            (v.float() - (n - s["target"][0].float())).square().mean()
+                            for v, n, s in zip(pieces, noise, samples)
+                        ]
+                    )
+                    flow.append(
+                        per_view.mean()
+                        if held_out is None
+                        else (per_view.sum() + per_view[held_out]) / (len(samples) + 1)
+                    )
+                next_t = schedule[start + step + 1]
+                x = [
+                    current + (next_t - t) * v.float() for current, v in zip(x, pieces)
+                ]
+                t = next_t
+            if prefix and step == prefix - 1:
+                # Preserve the trainable anchor connection while truncating history.
+                detached = state.detached()
+                g = pred.state.geometry
+                state = replace(
+                    detached,
+                    base_features=g.features,
+                    prior_means=g.means,
+                    geometry=replace(
+                        g,
+                        features=g.features
+                        + (detached.geometry.features - g.features.detach()),
+                        means=g.means + (detached.geometry.means - g.means.detach()),
+                    ),
+                )
         losses["flow"] = torch.stack(flow).mean()
         with torch.autocast(device_type=device.type, enabled=False):
+            from .rendering import render
+            from .geometry import resize_intrinsics
+
+            token_hw = diagnostic["features"].shape[-2:]
+            rendered = render(
+                state.geometry,
+                resize_intrinsics(
+                    condition["K"], tuple(supervision["rgb"].shape[-2:]), token_hw
+                ),
+                condition["c2w"],
+                *token_hw,
+                self.cfg.render_backend,
+                self.cfg.near,
+                self.cfg.far,
+            )
+            diagnostic = {
+                **diagnostic,
+                "shared_features": rendered.features,
+                "alpha": rendered.alpha,
+            }
             losses.update(
-                self.criterion.appearance(diagnostic, supervision, pred, mapping)
+                self.criterion.appearance(
+                    diagnostic, supervision, pred, mapping, held_out=held_out
+                )
             )
             gt = supervision["depth_linear"]
             valid = torch.isfinite(gt) & (gt > self.cfg.near) & (gt < self.cfg.far)
             # Depth head is in RGB cameras; register GT geometry instead of reusing an unregistered map.
             from .geometry import unproject, project, resize_intrinsics, sample_map
 
-            h, w = diagnostic["depth"].shape[-2:]
+            h, w = mvs_diagnostic["depth"].shape[-2:]
             terms = []
-            for i in range(3):
+            for i in writers:
                 xyz = unproject(
                     torch.where(valid[i], gt[i], torch.ones_like(gt[i])),
                     supervision["geometry_K"][i],
@@ -118,12 +205,12 @@ class CanonicalSystem(nn.Module):
                     self.cfg.near,
                     self.cfg.far,
                 )
-                estimate = sample_map(diagnostic["depth"][i : i + 1], grid[None])[
+                estimate = sample_map(mvs_diagnostic["depth"][i : i + 1], grid[None])[
                     0, :, 0
                 ]
-                conf = sample_map(diagnostic["mvs_confidence"][i : i + 1], grid[None])[
-                    0, :, 0
-                ]
+                conf = sample_map(
+                    mvs_diagnostic["mvs_confidence"][i : i + 1], grid[None]
+                )[0, :, 0]
                 good = valid[i].flatten() & inside
                 terms.append(masked_mean((estimate - z).abs() * conf.detach(), good))
             losses["mvs_depth"] = torch.stack(terms).mean()

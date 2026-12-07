@@ -7,7 +7,7 @@ from flux_mvwd.common import read_json, write_json, digest, file_hash
 from flux_mvwd.training_state import epoch_indices
 from .config import WorldConfig
 from .system import CanonicalSystem
-from .workflow import config_at, GroupCache, move
+from .workflow import config_at, open_group_cache, move
 from .checkpoint import (
     save_checkpoint,
     load_checkpoint,
@@ -60,7 +60,9 @@ def optimizer_groups(model, settings):
     return result
 
 
-def train(experiment, name, resume=None, initialize_from=None, max_updates=None):
+def train(
+    experiment, name, resume=None, initialize_from=None, max_updates=None, stop_at=None
+):
     from accelerate import Accelerator
     from accelerate.utils import DistributedDataParallelKwargs, set_seed
     from flux_mvwd.backend import load_text_encoder
@@ -87,8 +89,8 @@ def train(experiment, name, resume=None, initialize_from=None, max_updates=None)
         )
     set_seed(settings["seed"])
     device = acc.device
-    dataset = GroupCache(p / "cache/train", c["baseline_experiment"])
-    val = GroupCache(p / "cache/val", c["baseline_experiment"])
+    dataset = open_group_cache(p, c, "train")
+    val = open_group_cache(p, c, "val")
     if not dataset.meta.get("full_split") or not val.meta.get("full_split"):
         raise ValueError(
             "Formal method training requires complete train and val caches"
@@ -104,14 +106,18 @@ def train(experiment, name, resume=None, initialize_from=None, max_updates=None)
         "sources": source_identity(),
         "environment": environment_identity(),
         "config_sha256": file_hash(p / "config.json"),
-        "train_cache_sha256": file_hash(p / "cache/train/manifest.json"),
-        "val_cache_sha256": file_hash(p / "cache/val/manifest.json"),
+        "train_cache_sha256": file_hash(dataset.root / "manifest.json"),
+        "val_cache_sha256": file_hash(val.root / "manifest.json"),
         "world_size": acc.num_processes,
         "accumulation": accum,
         "groups": len(dataset),
         "padded_groups": per_epoch,
         "target_updates": budget,
     }
+    if stop_at is not None and not 0 < stop_at < budget:
+        raise ValueError(
+            "Bounded pilot stop must be inside the declared full trajectory"
+        )
     output = p / "training" / name
     if acc.is_main_process:
         output.mkdir(exist_ok=False)
@@ -270,6 +276,8 @@ def train(experiment, name, resume=None, initialize_from=None, max_updates=None)
                     "validate_each_epoch", True
                 ):
                     validate()
+                if stop_at is not None and progress["step"] >= stop_at:
+                    stop[0] = True
                 if stop[0] or progress["step"] >= budget:
                     break
         del loader
