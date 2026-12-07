@@ -27,6 +27,8 @@ class WorldConfig:
     geometry_ridge: float = 0.05
     burn_in_steps: int = 4
     sampler_steps: int = 50
+    # (minimum prefix, maximum prefix, integer sampling weight)
+    rollout_mix: tuple = ()
     held_out_probability: float = 0.5
 
     def validate(self):
@@ -61,6 +63,13 @@ class WorldConfig:
             and 0 <= self.burn_in_steps < self.sampler_steps - self.unroll_steps
         ):
             raise ValueError("Invalid recurrent world bounds or rollout schedule")
+        for low, high, weight in self.rollout_mix:
+            if (
+                any(type(x) is not int for x in (low, high, weight))
+                or not 0 <= low <= high <= self.sampler_steps - self.unroll_steps
+                or weight <= 0
+            ):
+                raise ValueError("Invalid rollout prefix range or sampling weight")
         return self
 
     def to_dict(self):

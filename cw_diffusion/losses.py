@@ -13,6 +13,13 @@ def masked_mean(value, valid):
     return clean.sum() / valid.sum().clamp_min(1)
 
 
+def semantic_cross_entropy(logits, labels):
+    # A fully unlabelled map contributes zero and keeps a valid backward path.
+    return F.cross_entropy(logits, labels, ignore_index=0, reduction="sum") / (
+        labels != 0
+    ).sum().clamp_min(1)
+
+
 class CanonicalLoss(nn.Module):
     def __init__(self, cfg, teacher_channels=384):
         super().__init__()
@@ -134,8 +141,8 @@ class CanonicalLoss(nn.Module):
         occ = F.interpolate(target["bev_occupancy"][None, None], hw, mode="nearest")[
             0, 0
         ]
-        loss["bev_semantic"] = F.cross_entropy(
-            pred.bev_semantic[None], sem[None], ignore_index=0
+        loss["bev_semantic"] = semantic_cross_entropy(
+            pred.bev_semantic[None], sem[None]
         )
         loss["bev_height"] = masked_mean(
             F.smooth_l1_loss(
@@ -213,7 +220,7 @@ class CanonicalLoss(nn.Module):
             target["semantic"][:, None].float(), hw, mode="nearest-exact"
         )[:, 0].long()
         logits = self.semantic(sr.features.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
-        loss["view_semantic"] = F.cross_entropy(logits, labels, ignore_index=0)
+        loss["view_semantic"] = semantic_cross_entropy(logits, labels)
         from .geometry import unproject
 
         normal_terms = []
@@ -281,12 +288,11 @@ class CanonicalLoss(nn.Module):
             losses.append(torch.cat(chunks).mean())
         return torch.stack(losses).mean() if losses else world.means.sum() * 0
 
-    def appearance(self, aux, target, pred, mapping, held_out=None):
-        features = aux["shared_features"]
+    def distill(self, features, alpha, target, held_out=None):
         v, c, h, w = features.shape
         teacher = target["teacher"].float() @ self.teacher_projection
         teacher = F.normalize(teacher, dim=-1).transpose(1, 2).reshape(v, c, h, w)
-        coverage = aux["alpha"][:, 0] > 0.05
+        coverage = alpha[:, 0] > 0.05
         projected = self.teacher_readout(features.permute(0, 2, 3, 1)).permute(
             0, 3, 1, 2
         )
@@ -294,9 +300,17 @@ class CanonicalLoss(nn.Module):
         losses = {"appearance_distill": masked_mean(error, coverage)}
         if held_out is not None:
             losses["heldout_world"] = masked_mean(error[held_out], coverage[held_out])
-        # Compute surface correspondences using actual depth-camera geometry, then sample RGB-feature planes.
+        return losses
+
+    def appearance(self, aux, target, pred, mapping, held_out=None, observations=None):
+        features = aux["shared_features"]
+        _, c, h, w = features.shape
+        losses = self.distill(features, aux["alpha"], target, held_out)
+        # Compute correspondences once and sample all injection streams together.
         # Small modality pose differences are registered explicitly rather than assuming co-location.
-        source = F.normalize(aux["features"], dim=1)
+        observations = observations if observations is not None else (aux["features"],)
+        n_blocks = len(observations)
+        source = torch.cat([F.normalize(x, dim=1) for x in observations], dim=1)
         rgbK = target["rgb_K"]
         rgbT = target["rgb_c2w"]
         depth = target["depth_linear"]
@@ -307,7 +321,7 @@ class CanonicalLoss(nn.Module):
         surface = []
         instance = []
         instance_features = {}
-        for i in range(3):
+        for i in range(source.shape[0]):
             valid = (
                 torch.isfinite(depth[i])
                 & (depth[i] > self.cfg.near)
@@ -329,8 +343,10 @@ class CanonicalLoss(nn.Module):
                 self.cfg.near,
                 self.cfg.far,
             )
-            first = sample_map(source[i : i + 1], grid[None])[0]
-            for j in range(i + 1, 3):
+            first = sample_map(source[i : i + 1], grid[None])[0].reshape(
+                -1, n_blocks, c
+            )
+            for j in range(i + 1, source.shape[0]):
                 g, z, ok = project(
                     xyz,
                     depthK[j],
@@ -363,7 +379,9 @@ class CanonicalLoss(nn.Module):
                     & (support > 1 - 1e-6)
                     & ((z - other).abs() < 0.05 + 0.01 * z.abs())
                 )
-                second = sample_map(source[j : j + 1], rg[None])[0]
+                second = sample_map(source[j : j + 1], rg[None])[0].reshape(
+                    -1, n_blocks, c
+                )
                 if ok.any():
                     surface.append(
                         (1 - F.cosine_similarity(first[ok], second[ok], dim=-1)).mean()
@@ -403,7 +421,8 @@ class CanonicalLoss(nn.Module):
                     score = F.normalize(observation, dim=-1) @ prototypes.T / 0.1
                     instance.append(
                         F.cross_entropy(
-                            score[None], torch.tensor([label], device=features.device)
+                            score,
+                            torch.full((n_blocks,), label, device=features.device),
                         )
                     )
         losses["instance_discrimination"] = (

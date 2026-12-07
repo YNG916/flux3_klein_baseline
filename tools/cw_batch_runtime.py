@@ -1,17 +1,8 @@
-"""Audited short-batch run control around the unchanged, frozen CW trainer.
-
-No model/optimizer/data/sampler/RNG math is replaced. At optimizer boundaries an
-extra all-reduce agrees on a soft-stop request. The trainer's existing handler
-then saves its complete state. DataLoader workers receive no process signals.
-"""
+"""Plan and verify restartable full CW training on an explicitly supplied Slurm job."""
 
 import argparse
-from contextlib import contextmanager
 from pathlib import Path
-import inspect
-import math
 import os
-import signal
 import sys
 
 from flux_mvwd.common import file_hash, read_json, write_json
@@ -52,13 +43,31 @@ def verify_checkpoint(path, contract):
     return m
 
 
-def create_plan(experiment, attempt, output):
+def create_plan(
+    experiment, attempt, output, allow_fresh=False, allocation=None, acceptance=None
+):
     from cw_diffusion.workflow import config_at, open_group_cache
-    from cw_diffusion.checkpoint import source_identity, environment_identity
+    from cw_diffusion.checkpoint import training_contract
 
     if Path(attempt).name != attempt or attempt in (".", ".."):
         raise ValueError("Simple unique attempt name required")
     p, c = config_at(experiment)
+    if acceptance is not None:
+        acceptance = Path(acceptance).resolve()
+        report = read_json(acceptance)
+        experiment_manifest = read_json(p / "manifest.json")
+        if not (
+            report["complete"]
+            and report["world_size"] == c["training"]["world_size"]
+            and report["sources"] == experiment_manifest["sources"]
+            and report["environment"] == experiment_manifest["environment"]
+            and report["config_sha256"] == experiment_manifest["recipe_sha256"]
+            and report["renderer_oracle"]["sparse_render_alpha_and_feature_parity"]
+            and report["dense_renderer"]["complete"]
+            and report["zero_adapter_max_velocity_error"] == 0
+            and report["ddp_max_gradient_norm_difference"] <= 1e-6
+        ):
+            raise ValueError("Four-GPU acceptance differs from the frozen recipe")
     caches = {s: open_group_cache(p, c, s) for s in ("train", "val")}
     if any(
         not x.meta.get("complete") or not x.meta.get("full_split")
@@ -66,22 +75,8 @@ def create_plan(experiment, attempt, output):
     ):
         raise ValueError("Full verified train/val caches required")
     settings = c["training"]
-    world, accum = settings["world_size"], settings["accumulation"]
-    groups = len(caches["train"])
-    padded = math.ceil(groups / (world * accum)) * world * accum
-    budget = settings["epochs"] * (padded // (world * accum))
-    contract = dict(
-        sources=source_identity(),
-        environment=environment_identity(),
-        config_sha256=file_hash(p / "config.json"),
-        train_cache_sha256=file_hash(caches["train"].root / "manifest.json"),
-        val_cache_sha256=file_hash(caches["val"].root / "manifest.json"),
-        world_size=world,
-        accumulation=accum,
-        groups=groups,
-        padded_groups=padded,
-        target_updates=budget,
-    )
+    contract = training_contract(p, settings, caches["train"], caches["val"])
+    budget = contract["target_updates"]
     candidates = []
     for f in (p / "training").glob("*/*/metadata.json"):
         m = read_json(f)
@@ -91,28 +86,38 @@ def create_plan(experiment, attempt, output):
                     "Foreign complete checkpoint within experiment: " + str(f)
                 )
             candidates.append((m["progress"]["step"], f.stat().st_mtime_ns, f.parent))
-    if not candidates:
-        raise ValueError("No complete same-trajectory checkpoint available")
-    step, _, checkpoint = max(candidates)
-    verify_checkpoint(checkpoint, contract)
+    if candidates:
+        step, _, checkpoint = max(candidates)
+        verify_checkpoint(checkpoint, contract)
+        resume = str(checkpoint.resolve())
+    elif allow_fresh and not any((p / "training").iterdir()):
+        step, resume = 0, None
+    else:
+        raise ValueError(
+            "No complete checkpoint. Starting at step zero requires explicit authorization "
+            "and an unused experiment training directory."
+        )
     if (p / "steps" / f"{attempt}.json").exists() or (
         p / "training" / attempt
     ).exists():
         raise FileExistsError("Attempt exists; never overwrite an earlier run")
     plan = dict(
-        schema="cw-short-batch-v1",
+        schema="cw-full-training-plan-v2",
         experiment=experiment,
         attempt=attempt,
         experiment_path=str(p),
-        resume=str(checkpoint.resolve()),
+        resume=resume,
         start_step=step,
-        stop_after_checkpoint=budget,
         target_updates=budget,
         contract=contract,
         training_complete=step >= budget,
+        acceptance_sha256=file_hash(acceptance) if acceptance is not None else None,
         runtime_sha256=file_hash(Path(__file__)),
-        batch_script_sha256=file_hash(ROOT / "slurm/cw_resume.sbatch"),
-        slurm_job_id=os.environ.get("SLURM_JOB_ID"),
+        launchers={
+            name: file_hash(ROOT / "slurm" / name)
+            for name in ("cw_resume.sbatch", "cw_existing_allocation.sh")
+        },
+        slurm_job_id=allocation or os.environ.get("SLURM_JOB_ID"),
     )
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -120,74 +125,10 @@ def create_plan(experiment, attempt, output):
         raise FileExistsError("Plan already exists")
     write_json(output, plan)
     print(
-        f"resume_step={step} stop_checkpoint={plan['stop_after_checkpoint']} full_budget={budget}",
+        f"resume_step={step} full_budget={budget}",
         flush=True,
     )
     return plan
-
-
-class StopController:
-    def __init__(self, stop_file, target_step):
-        self.stop_file = Path(stop_file)
-        self.target_step = target_step
-        self.reason = None
-
-    def request_stop(self, reason):
-        if self.reason is None:
-            handler = signal.getsignal(signal.SIGTERM)
-            if not callable(handler):
-                raise RuntimeError(
-                    "Trainer's cooperative SIGTERM handler is not installed"
-                )
-            self.reason = reason
-            handler(signal.SIGTERM, None)
-
-    def optimizer_boundary(self, accelerator, value, reduce_impl):
-        flag = value.new_tensor(int(self.stop_file.exists()))
-        request = reduce_impl(accelerator, flag, reduction="sum")
-        if request.item() > 0:
-            self.request_stop("slurm_advance_warning")
-
-    def checkpoint_complete(self, progress):
-        if progress["step"] >= self.target_step:
-            self.request_stop("next_complete_periodic_checkpoint")
-
-
-@contextmanager
-def run_control(controller):
-    from accelerate import Accelerator
-    import cw_diffusion.training as training
-
-    original_reduce = Accelerator.reduce
-    original_save = training.save_checkpoint
-    training_file = Path(training.__file__).resolve()
-
-    def reduce(accelerator, tensor, *args, **kwargs):
-        result = original_reduce(accelerator, tensor, *args, **kwargs)
-        caller = inspect.currentframe().f_back
-        # The scalar loss reduction occurs after an optimizer step and sampler update.
-        boundary = (
-            getattr(tensor, "ndim", -1) == 0
-            and caller.f_code.co_name == "train"
-            and Path(caller.f_code.co_filename).resolve() == training_file
-        )
-        del caller
-        if boundary:
-            controller.optimizer_boundary(accelerator, tensor, original_reduce)
-        return result
-
-    def save(destination, model, optimizer, progress, contract, accelerator, generator):
-        original_save(
-            destination, model, optimizer, progress, contract, accelerator, generator
-        )
-        # All ranks have completed the native checkpoint barriers before requesting stop.
-        controller.checkpoint_complete(progress)
-
-    Accelerator.reduce, training.save_checkpoint = reduce, save
-    try:
-        yield
-    finally:
-        Accelerator.reduce, training.save_checkpoint = original_reduce, original_save
 
 
 def run(plan_path, stop_file):
@@ -199,7 +140,14 @@ def run(plan_path, stop_file):
     p, _ = config_at(plan["experiment"])
     if (
         plan["runtime_sha256"] != file_hash(Path(__file__))
-        or plan["batch_script_sha256"] != file_hash(ROOT / "slurm/cw_resume.sbatch")
+        or any(
+            sha != file_hash(ROOT / "slurm" / name)
+            for name, sha in plan["launchers"].items()
+        )
+        or (
+            plan["slurm_job_id"] is not None
+            and plan["slurm_job_id"] != os.environ.get("SLURM_JOB_ID")
+        )
         or plan["contract"]["sources"] != source_identity()
         or plan["contract"]["environment"] != environment_identity()
     ):
@@ -216,12 +164,10 @@ def run(plan_path, stop_file):
                     progress=metadata["progress"],
                     stop_reason="already_complete",
                     full_training_complete=True,
-                    original_model_training_source_unchanged=True,
                     plan_sha256=file_hash(plan_path),
                 ),
             )
         return
-    controller = StopController(stop_file, plan["stop_after_checkpoint"])
     argv = sys.argv
     try:
         sys.argv = [
@@ -229,11 +175,12 @@ def run(plan_path, stop_file):
             "train",
             plan["experiment"],
             plan["attempt"],
-            "--resume",
-            plan["resume"],
+            "--stop-file",
+            stop_file,
         ]
-        with run_control(controller):
-            native_main()
+        if plan["resume"] is not None:
+            sys.argv.extend(("--resume", plan["resume"]))
+        native_main()
     finally:
         sys.argv = argv
     if int(os.environ.get("RANK", "0")) == 0:
@@ -252,10 +199,9 @@ def run(plan_path, stop_file):
                 complete=True,
                 checkpoint=str(paths[0]),
                 progress=metadata["progress"],
-                stop_reason=controller.reason,
+                stop_requested=Path(stop_file).exists(),
                 full_training_complete=metadata["progress"]["step"]
                 >= plan["target_updates"],
-                original_model_training_source_unchanged=True,
                 plan_sha256=file_hash(plan_path),
             ),
         )
@@ -268,12 +214,22 @@ def main():
     a.add_argument("experiment")
     a.add_argument("attempt")
     a.add_argument("--output", required=True)
+    a.add_argument("--allow-fresh", action="store_true")
+    a.add_argument("--allocation")
+    a.add_argument("--acceptance", help="Matching four-GPU validation.json")
     a = sub.add_parser("run")
     a.add_argument("--plan", required=True)
     a.add_argument("--stop-file", required=True)
     args = parser.parse_args()
     if args.command == "plan":
-        create_plan(args.experiment, args.attempt, args.output)
+        create_plan(
+            args.experiment,
+            args.attempt,
+            args.output,
+            args.allow_fresh,
+            args.allocation,
+            args.acceptance,
+        )
     else:
         run(args.plan, args.stop_file)
 

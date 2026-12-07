@@ -37,6 +37,7 @@ def test_complete_method_loss_unroll_and_finite_gradients():
             mvs_depth_bins=4,
             render_backend="reference",
             unroll_steps=2,
+            rollout_mix=((2, 2, 1),),
         )
         model = CanonicalSystem(d.DiT(False).to(torch.bfloat16), cfg)
         T = torch.eye(4).repeat(3, 1, 1)
@@ -110,6 +111,18 @@ def test_complete_method_loss_unroll_and_finite_gradients():
         assert not bad, bad
         assert model.world.field.weight.grad.abs().sum() > 0
         assert model.dit.feedback["0"].out.weight.grad.abs().sum() > 0
+        assert model.dit.feedback["0"].extract[-1].weight.grad.abs().sum() > 0
+        target["bev_semantic"].zero_()
+        target["semantic"].zero_()
+        model.zero_grad()
+        loss_world, world_parts = model(
+            condition, samples, target, None, torch.Generator().manual_seed(3), "world"
+        )
+        assert torch.isfinite(loss_world)
+        assert world_parts["bev_semantic"] == world_parts["view_semantic"] == 0
+        assert world_parts["appearance_distill"] > 0 and "flow" not in world_parts
+        loss_world.backward()
+        assert model.criterion.teacher_readout.weight.grad.abs().sum() > 0
         assert {
             "surface",
             "instance_discrimination",
@@ -184,3 +197,17 @@ def test_optimizer_separates_pretrained_adapter_from_new_modules():
     assert {id(x) for x in by_name["new"]["params"]} == {
         id(x) for x in m.world.parameters()
     }
+
+
+def test_rollout_schedule_reproducibility_and_clean_endpoint():
+    from cw_diffusion.system import sample_rollout
+
+    cfg = WorldConfig(rollout_mix=((0, 4, 90), (5, 12, 9), (24, 32, 1))).validate()
+    device = torch.device("cpu")
+    rng = torch.Generator().manual_seed(1337)
+    windows = [sample_rollout(cfg, rng, device) for _ in range(1600)]
+    rng.manual_seed(1337)
+    assert windows == [sample_rollout(cfg, rng, device) for _ in windows]
+    assert all(0 <= start <= 50 - prefix - 2 for start, prefix in windows)
+    assert any(start + prefix + 2 == 50 for start, prefix in windows)
+    assert any(start == 0 and prefix >= 24 for start, prefix in windows)

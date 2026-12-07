@@ -22,6 +22,8 @@ def infer(
     max_episodes=None,
     resume_predictions=None,
     selection=None,
+    world_mode="full",
+    held_out_robot=None,
 ):
     from accelerate import Accelerator
     from flux3.pipeline import pack, scaled_ids, to_pil
@@ -29,6 +31,19 @@ def infer(
     from flux3.sampling import timesteps
 
     p, c = config_at(experiment)
+    if world_mode not in (
+        "full",
+        "no-feedback",
+        "read-only",
+        "freeze-appearance",
+        "no-geometry",
+    ):
+        raise ValueError("Unknown world diagnostic mode")
+    if held_out_robot is not None and held_out_robot not in (0, 1, 2):
+        raise ValueError("Held-out robot must be a benchmark camera index")
+    writers = tuple(i for i in range(3) if i != held_out_robot)
+    if world_mode == "read-only":
+        writers = ()
     acc = Accelerator()
     device = acc.device
     if device.type != "cuda":
@@ -83,7 +98,10 @@ def infer(
         "method_sources": source_identity(),
         "method_checkpoint": str(Path(checkpoint).resolve()),
         "method_checkpoint_sha256": file_hash(Path(checkpoint) / "metadata.json"),
-        "cross_view_exchange": True,
+        "cross_view_exchange": world_mode not in ("no-feedback", "read-only"),
+        "world_mode": world_mode,
+        "held_out_robot": held_out_robot,
+        "world_write_views": list(writers),
         "generation_mode": "coupled-three-view-separate-native-streams",
         "memory_scope": "one shared appearance state per synchronous frame and CFG branch",
     }
@@ -111,6 +129,7 @@ def infer(
             checkpoint,
             model,
             {
+                "experiment_manifest_sha256": file_hash(p / "manifest.json"),
                 "config_sha256": file_hash(p / "config.json"),
                 "sources": source_identity(),
                 "environment": environment_identity(),
@@ -229,6 +248,11 @@ def infer(
                     condition["c2w"][None].expand(2, -1, -1, -1),
                     (h, w),
                     t,
+                    write_views=writers,
+                    enable_read=world_mode != "no-feedback",
+                    enable_appearance=world_mode
+                    not in ("read-only", "freeze-appearance"),
+                    enable_geometry=world_mode not in ("read-only", "no-geometry"),
                 )
                 with torch.autocast("cuda", dtype=torch.bfloat16):
                     velocity, states, aux = model.dit(packed, context)
@@ -248,8 +272,38 @@ def infer(
                                 cfg_branch=branch,
                                 max_memory_residual_ratio=float(ratio.max()),
                                 max_read_residual_ratio=float(read_ratio),
+                                max_effective_read_ratio=float(
+                                    torch.stack(
+                                        [
+                                            x[branch]["max_effective_read_ratio"]
+                                            for x in aux
+                                        ]
+                                    ).max()
+                                ),
+                                max_geometry_displacement_m=float(
+                                    (state.geometry.means - state.prior_means)
+                                    .norm(dim=-1)
+                                    .max()
+                                ),
+                                max_mvs_confidence=float(
+                                    torch.stack(
+                                        [
+                                            x[branch]["mvs_confidence"].amax()
+                                            for x in aux
+                                        ]
+                                    ).max()
+                                ),
+                                mean_appearance_confidence=float(
+                                    state.appearance_confidence.mean()
+                                )
+                                if state.appearance_confidence is not None
+                                else 0.0,
                                 velocity_rms=float(
-                                    velocity.float().square().mean().sqrt()
+                                    velocity.chunk(2)[branch]
+                                    .float()
+                                    .square()
+                                    .mean()
+                                    .sqrt()
                                 ),
                             )
                         )

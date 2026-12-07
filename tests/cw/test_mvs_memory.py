@@ -141,3 +141,11 @@ def test_geometry_solve_is_zero_for_zero_rendered_residual():
     result = geometry_displacement(cameras, torch.ones_like(weights), weights, 0.01)
     torch.testing.assert_close(result[0], torch.tensor([0.0, 0.0, 0.9 / 0.91]))
     assert not result[1].any()
+
+
+def test_global_plane_reserve_reaches_far_end_with_covered_prior():
+    from cw_diffusion.mvs import depth_planes
+
+    broad = depth_planes(0.1, 15, 11, torch.device("cpu"))
+    torch.testing.assert_close(broad[[0, -1]], torch.tensor([0.1, 15.0]))
+    assert (broad[1:] > broad[:-1]).all()

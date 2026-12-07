@@ -58,6 +58,12 @@ def initialize(name, config_path):
     base = read_json(baseline / "config.json")
     if file_hash(baseline / "config.json") != original["config_sha256"]:
         raise ValueError("Baseline config changed")
+    if wc.sampler_steps != base["inference"]["steps"]:
+        raise ValueError(
+            "CW training and baseline inference must share the Euler step count"
+        )
+    if c["training"]["stage"] not in ("world", "fusion", "joint"):
+        raise ValueError("Unknown canonical-world training stage")
     # Explicit bridge: only the new human CLI dispatch may differ; data/model/cache code must be identical.
     for f, h in original["source_sha256"].items():
         if f != "mvwd" and file_hash(ROOT / f) != h:
@@ -129,6 +135,7 @@ def initialize(name, config_path):
         p / "manifest.json",
         {
             "schema": "cw-experiment-v2",
+            "recipe_sha256": file_hash(config_path),
             "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "sources": sources,
             "config_sha256": file_hash(p / "config.json"),
@@ -154,9 +161,7 @@ def initialize(name, config_path):
             "epochs": c["training"]["epochs"],
             "inherited_baseline_epochs": 10,
             "additional_method_epochs": c["training"]["epochs"],
-            "synchronous_frames_per_epoch": 37194,
-            "views_per_epoch": 111582,
-            "world_size": 4,
+            "world_size": c["training"]["world_size"],
             "per_rank_synchronous_frames": 1,
             "accumulation": c["training"]["accumulation"],
             "target_hw": base["target_hw"],

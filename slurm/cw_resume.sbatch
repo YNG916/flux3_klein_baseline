@@ -45,6 +45,7 @@ export PYTHONPATH="$repo_root/vendor/flux3/src:$repo_root${PYTHONPATH:+:$PYTHONP
 export SLURM_EXPORT_ENV=ALL
 run_root="$repo_root/artifacts/cw_v2/experiments/$experiment"
 [[ -d "$run_root/reports" ]] || exit 2
+acceptance="$(realpath -e -- "${CW_GPU_ACCEPTANCE:?Set CW_GPU_ACCEPTANCE to matching validation.json}")"
 # One batch writer per training trajectory. Never overlap two resumes.
 exec 9> "$run_root/.batch-training.lock"
 flock -n 9 || { echo 'Another batch writer holds this experiment' >&2; exit 2; }
@@ -55,7 +56,7 @@ stop_file="$batch_root/STOP_REQUESTED"
 request_stop() { touch -- "$stop_file"; }
 trap request_stop USR1 TERM INT
 date -u
-"$CW_PYTHON" -m tools.cw_batch_runtime plan "$experiment" "$attempt" --output "$batch_root/plan.json"
+"$CW_PYTHON" -m tools.cw_batch_runtime plan "$experiment" "$attempt" --allow-fresh --acceptance "$acceptance" --output "$batch_root/plan.json"
 srun --ntasks=1 --cpu-bind=none --cpus-per-task=64 --gres=gpu:4 --kill-on-bad-exit=1 \
   "$CW_PYTHON" -m accelerate.commands.launch --num_machines 1 --num_processes 4 --multi_gpu \
   --mixed_precision bf16 --dynamo_backend no --module tools.cw_batch_runtime run \

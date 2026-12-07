@@ -1,65 +1,74 @@
 from pathlib import Path
-import signal
 import torch
 import pytest
 
-from tools.cw_batch_runtime import StopController, verify_checkpoint
+from tools.cw_batch_runtime import create_plan, verify_checkpoint
+from cw_diffusion.training import distributed_stop_requested
 from cw_diffusion.checkpoint import save_checkpoint
 from types import SimpleNamespace
 
 
-def test_soft_stop_uses_native_handler_without_signalling_workers(tmp_path):
-    seen = []
-    old = signal.signal(signal.SIGTERM, lambda *args: seen.append(args))
-    try:
-        control = StopController(tmp_path / "STOP", 2000)
-        control.checkpoint_complete({"step": 1999})
-        assert not seen
-        control.checkpoint_complete({"step": 2000})
-        control.checkpoint_complete({"step": 2000})
-        assert len(seen) == 1 and seen[0] == (signal.SIGTERM, None)
-        assert control.reason == "next_complete_periodic_checkpoint"
-    finally:
-        signal.signal(signal.SIGTERM, old)
+def test_stop_request_synchronizes_signals_and_files(tmp_path):
+    path = tmp_path / "STOP"
+    acc = SimpleNamespace(device=torch.device("cpu"), reduce=lambda x, reduction: x)
+    assert not distributed_stop_requested(acc, False, path)
+    assert distributed_stop_requested(acc, True, path)
+    path.touch()
+    assert distributed_stop_requested(acc, False, path)
+    path.unlink()
+
+    def remote_rank_requested(value, reduction):
+        assert reduction == "sum" and value.item() == 0
+        return value.new_tensor(1)
+
+    acc.reduce = remote_rank_requested
+    assert distributed_stop_requested(acc, False, path)
 
 
-def test_advance_warning_is_synchronized_before_requesting_stop(tmp_path):
-    seen = []
-    old = signal.signal(signal.SIGTERM, lambda *_: seen.append(True))
-    try:
-        control = StopController(tmp_path / "STOP", 2000)
+def test_fresh_plan_requires_explicit_permission_and_never_uses_foreign_checkpoints(
+    tmp_path, monkeypatch
+):
+    from cw_diffusion import workflow
+    from flux_mvwd.common import write_json
 
-        def remote_rank_requested(acc, value, reduction):
-            assert reduction == "sum" and value.item() == 0
-            return value.new_tensor(1)
+    for folder in ["train", "val", "training", "steps"]:
+        (tmp_path / folder).mkdir()
+    for path in [
+        "config.json",
+        "manifest.json",
+        "train/manifest.json",
+        "val/manifest.json",
+    ]:
+        write_json(tmp_path / path, {})
+    settings = {"world_size": 4, "accumulation": 4, "epochs": 10}
+    monkeypatch.setattr(
+        workflow, "config_at", lambda _: (tmp_path, {"training": settings})
+    )
 
-        control.optimizer_boundary(None, torch.tensor(1.0), remote_rank_requested)
-        assert seen and control.reason == "slurm_advance_warning"
-    finally:
-        signal.signal(signal.SIGTERM, old)
+    class Cache:
+        meta = {"complete": True, "full_split": True}
 
+        def __init__(self, split):
+            self.root = tmp_path / split
 
-def test_no_default_sigterm_fallback_can_kill_training_process(tmp_path):
-    old = signal.signal(signal.SIGTERM, signal.SIG_DFL)
-    try:
-        with pytest.raises(RuntimeError, match="cooperative"):
-            StopController(tmp_path / "STOP", 1).checkpoint_complete({"step": 1})
-    finally:
-        signal.signal(signal.SIGTERM, old)
+        def __len__(self):
+            return 17
 
-
-def test_full_budget_mode_does_not_stop_at_first_periodic_checkpoint(tmp_path):
-    seen = []
-    old = signal.signal(signal.SIGTERM, lambda *_: seen.append(True))
-    try:
-        control = StopController(tmp_path / "STOP", 23250)
-        control.checkpoint_complete({"step": 2000})
-        control.checkpoint_complete({"step": 23000})
-        assert not seen
-        control.checkpoint_complete({"step": 23250})
-        assert seen
-    finally:
-        signal.signal(signal.SIGTERM, old)
+    monkeypatch.setattr(
+        workflow, "open_group_cache", lambda _p, _c, split: Cache(split)
+    )
+    plan_path = tmp_path / "plan.json"
+    with pytest.raises(ValueError, match="No complete checkpoint"):
+        create_plan("exp", "start", plan_path)
+    assert not plan_path.exists()
+    plan = create_plan("exp", "start", plan_path, allow_fresh=True)
+    assert plan["start_step"] == 0 and plan["resume"] is None
+    assert plan["target_updates"] == 20
+    foreign = tmp_path / "training/attempt/step/metadata.json"
+    foreign.parent.mkdir(parents=True)
+    write_json(foreign, {"complete": True, "contract": {}})
+    with pytest.raises(ValueError, match="Foreign complete checkpoint"):
+        create_plan("exp", "start", tmp_path / "again.json", allow_fresh=True)
 
 
 def test_batch_checkpoint_verification_requires_complete_optimizer_and_rng(tmp_path):

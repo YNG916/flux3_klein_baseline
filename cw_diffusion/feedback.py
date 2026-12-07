@@ -46,7 +46,17 @@ class SharedWorldUpdater(nn.Module):
         nn.init.zeros_(self.candidate[-1].bias)
 
     def forward(
-        self, state, features, prior, K, c2w, sigma, write_views, refine_geometry
+        self,
+        state,
+        features,
+        prior,
+        K,
+        c2w,
+        sigma,
+        write_views,
+        refine_geometry,
+        *,
+        enable_appearance=True,
     ):
         world = state.geometry
         v, d, h, w = features.shape
@@ -136,6 +146,9 @@ class SharedWorldUpdater(nn.Module):
             torch.lerp(previous, candidate, gate), radius
         )
         app_conf = torch.lerp(app_conf, evidence[:, 0], gate[:, 0])
+        if not enable_appearance:
+            memory = world.features
+            app_conf = state.appearance_confidence
         means = world.means
         geo_prior = state.confidence
         if refine_geometry and len(write_views) >= 2:
@@ -215,6 +228,9 @@ class CanonicalFeedback(nn.Module):
         updater,
         write_views=None,
         refine_geometry=False,
+        *,
+        enable_read=True,
+        enable_appearance=True,
     ):
         v, n, _ = target_tokens.shape
         h, w = hw
@@ -223,12 +239,13 @@ class CanonicalFeedback(nn.Module):
             raise ValueError("Expected synchronous camera token grids")
         if write_views is None:
             write_views = tuple(range(v))
-        if (
-            not write_views
-            or len(set(write_views)) != len(write_views)
-            or any(x < 0 or x >= v for x in write_views)
+        if len(set(write_views)) != len(write_views) or any(
+            x < 0 or x >= v for x in write_views
         ):
             raise ValueError("Expected unique observation camera indices")
+        update_world = bool(write_views) and (
+            enable_appearance or (refine_geometry and len(write_views) >= 2)
+        )
         embedding = self.extract(target_tokens.float())
         scale, bias = self.noise_condition(torch.stack((sigma, 1 - sigma))).chunk(2)
         query = F.layer_norm(embedding * (1 + 0.1 * scale.tanh()) + 0.1 * bias, (d,))
@@ -252,7 +269,7 @@ class CanonicalFeedback(nn.Module):
             self.cfg.render_backend,
             self.cfg.near,
             self.cfg.far,
-            correspondence=True,
+            correspondence=update_world,
         )
         invariant = prior.features[:, :d]
         view_ray = F.normalize(torch.stack([pixel_rays(k, h, w) for k in K]), dim=-1)
@@ -301,10 +318,25 @@ class CanonicalFeedback(nn.Module):
             / math.sqrt(target_tokens.shape[-1])
         )
         residual = bound_rms(self.out(attended) * gate, limit)
+        if not enable_read:
+            residual = torch.zeros_like(residual)
         output = target_tokens + residual.to(target_tokens)
-        updated, depth, geo_conf = updater(
-            state, features, prior, K, c2w, sigma, write_views, refine_geometry
-        )
+        if update_world:
+            updated, depth, geo_conf = updater(
+                state,
+                features,
+                prior,
+                K,
+                c2w,
+                sigma,
+                write_views,
+                refine_geometry,
+                enable_appearance=enable_appearance,
+            )
+        else:
+            updated, depth = state, prior.depth
+            geo_conf = torch.zeros_like(depth)
+        observation_rms = (limit / self.cfg.read_residual_fraction).clamp_min(1e-8)
         return (
             output,
             updated,
@@ -315,6 +347,15 @@ class CanonicalFeedback(nn.Module):
                 "alpha": prior.alpha,
                 "render_depth": prior.depth,
                 "mvs_confidence": geo_conf,
+                "max_effective_read_ratio": (
+                    (output.detach().float() - target_tokens.detach().float())
+                    .square()
+                    .mean(-1, keepdim=True)
+                    .sqrt()
+                    / observation_rms
+                ).amax()
+                if not self.training
+                else None,
                 "max_read_ratio": (
                     residual.detach().norm(dim=-1, keepdim=True)
                     * self.cfg.read_residual_fraction

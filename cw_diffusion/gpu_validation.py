@@ -100,6 +100,66 @@ def validate_renderer(device):
     }
 
 
+@torch.no_grad()
+def validate_dense_renderer(device):
+    from .rendering import GaussianWorld, render
+
+    n = 51_552
+    v, h, w, channels = 3, 16, 28, 8
+    rng = torch.Generator(device=device).manual_seed(311)
+    means = torch.rand(n, 3, generator=rng, device=device)
+    means[:, :2] = (means[:, :2] - 0.5) * 7
+    means[:, 2] = 0.9 + means[:, 2] * 8
+    # Foreground sheets cause early transmittance termination on occupied rays.
+    means[: n // 4, :2] *= 0.2
+    means[: n // 4, 2] = 0.9 + (means[: n // 4, 2] - 0.9) * 0.15
+    quats = torch.randn(n, 4, generator=rng, device=device)
+    scales = torch.rand(n, 3, generator=rng, device=device) * 0.14 + 0.035
+    opacity = torch.rand(n, generator=rng, device=device) * 0.75 + 0.05
+    features = torch.randn(n, channels, generator=rng, device=device)
+    world = GaussianWorld(
+        means, quats, scales, opacity, features, torch.arange(n, device=device)
+    )
+    K = torch.tensor(
+        [[19.0, 0, w / 2], [0, 18.0, h / 2], [0, 0, 1.0]], device=device
+    ).expand(v, -1, -1)
+    cameras = torch.eye(4, device=device).repeat(v, 1, 1)
+    cameras[1, 0, 3] = 0.5
+    cameras[2, 1, 3] = -0.5
+    raster = render(world, K.contiguous(), cameras, h, w, "gsplat", correspondence=True)
+    links = raster.correspondence
+    rays = links.camera * (h * w) + links.pixel
+    z = means[links.gaussian, 2]
+    packed = torch.cat(
+        (features[links.gaussian], z[:, None], torch.ones_like(z[:, None])), -1
+    )
+    reconstructed = packed.new_zeros(v * h * w, channels + 2).index_add(
+        0, rays, packed * links.weight[:, None]
+    )
+    native = torch.cat(
+        (raster.features * raster.alpha, raster.depth * raster.alpha, raster.alpha), 1
+    )
+    expected = native.permute(0, 2, 3, 1).reshape_as(reconstructed)
+    torch.testing.assert_close(reconstructed, expected, atol=6e-5, rtol=6e-5)
+    if (
+        raster.alpha.min() < 0
+        or raster.alpha.max() < 0.99
+        or links.camera.unique().numel() != v
+    ):
+        raise AssertionError(
+            "Dense renderer scene did not exercise three-camera occlusion"
+        )
+    return {
+        "complete": True,
+        "gaussians": n,
+        "cameras": v,
+        "pair_count": int(links.weight.numel()),
+        "max_alpha_feature_weighted_depth_error": float(
+            (expected - reconstructed).abs().max()
+        ),
+    }
+
+
 def validate(config_path, output, ddp=False):
     if not torch.cuda.is_available():
         raise RuntimeError("GPU allocation required")
@@ -156,6 +216,7 @@ def validate(config_path, output, ddp=False):
         raise RuntimeError("gsplat CUDA extension unavailable")
     phase("Gaussian CPU/CUDA numerical and gradient equivalence")
     report["renderer_oracle"] = validate_renderer(device)
+    report["dense_renderer"] = validate_dense_renderer(device)
     phase("loading real train conditions and supervision")
     from flux_mvwd.backend import load_dit, load_text_encoder, checked_text
     from flux_mvwd.lora import inject, load_adapter
@@ -206,7 +267,9 @@ def validate(config_path, output, ddp=False):
     load_adapter(
         backbone, load_file(str(Path(c["baseline_checkpoint"]) / "lora.safetensors"))
     )
-    model = CanonicalSystem(backbone, WorldConfig(**c["world"])).to(device)
+    model = CanonicalSystem(
+        backbone, WorldConfig(**c["world"]), sampler_shift=config["inference"]["shift"]
+    ).to(device)
     text = load_text_encoder(config, device)
     model.eval()
     entries = []
@@ -282,6 +345,19 @@ def validate(config_path, output, ddp=False):
     }
     if not norms or not all(x > 0 for x in norms.values()):
         raise AssertionError("Missing active world/adapter gradient")
+    for label, parameter_prefix in (
+        ("memory_candidate", "dit.updater.candidate."),
+        ("geometry_gate", "dit.updater.geometry_gate."),
+        ("mvs_calibration", "dit.updater.mvs.calibrate."),
+    ):
+        gradients = [
+            p.grad.detach().square().sum()
+            for n, p in model.named_parameters()
+            if n.startswith(parameter_prefix) and p.grad is not None
+        ]
+        report.setdefault("updater_gradient_norms", {})[label] = (
+            float(torch.stack(gradients).sum().sqrt()) if gradients else 0.0
+        )
     if acc:
         vector = torch.tensor([norms[n] for n in sorted(norms)], device=device)
         all_norms = acc.gather(vector).reshape(world_size, -1)

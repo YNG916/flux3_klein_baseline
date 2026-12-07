@@ -1,5 +1,6 @@
 """Full coupled method, with native independent streams and shared synchronous-world feedback."""
 
+from contextlib import nullcontext
 from dataclasses import replace
 
 import torch
@@ -9,10 +10,32 @@ from .native import CanonicalDiT, SceneContext
 from .losses import CanonicalLoss, masked_mean
 
 
+def sample_rollout(cfg, generator, device):
+    mix = cfg.rollout_mix or ((0, cfg.burn_in_steps, 1),)
+    draw, duration, offset, from_noise = torch.rand(
+        4, device=device, generator=generator
+    ).tolist()
+    draw *= sum(weight for _, _, weight in mix)
+    for low, high, weight in mix:
+        if draw < weight:
+            break
+        draw -= weight
+    prefix = low + int(duration * (high - low + 1))
+    # Long prefixes begin at pure noise. Short and medium windows still supervise
+    # every schedule step, including the low-noise end of the actual sampler.
+    start = (
+        0
+        if low > cfg.burn_in_steps and from_noise < 0.5
+        else int(offset * (cfg.sampler_steps - cfg.unroll_steps - prefix + 1))
+    )
+    return start, prefix
+
+
 class CanonicalSystem(nn.Module):
-    def __init__(self, backbone, cfg):
+    def __init__(self, backbone, cfg, *, sampler_shift=16.0):
         super().__init__()
         self.cfg = cfg
+        self.sampler_shift = sampler_shift
         self.world = WorldEncoder(cfg)
         self.dit = CanonicalDiT(backbone, cfg)
         self.criterion = CanonicalLoss(cfg)
@@ -30,6 +53,24 @@ class CanonicalSystem(nn.Module):
             )
             losses, mapping = self.criterion.layout(pred, supervision)
             losses.update(self.criterion.geometry(pred, supervision))
+            if stage == "world":
+                from .geometry import resize_intrinsics
+                from .rendering import render
+
+                image_hw = tuple(supervision["rgb"].shape[-2:])
+                token_hw = tuple(size // 16 for size in image_hw)
+                initial = render(
+                    pred.state.geometry,
+                    resize_intrinsics(condition["K"], image_hw, token_hw),
+                    condition["c2w"],
+                    *token_hw,
+                    self.cfg.render_backend,
+                    self.cfg.near,
+                    self.cfg.far,
+                )
+                losses.update(
+                    self.criterion.distill(initial.features, initial.alpha, supervision)
+                )
         if stage == "world":
             return self.criterion.total(losses), losses
         from flux3.pipeline import pack
@@ -38,30 +79,8 @@ class CanonicalSystem(nn.Module):
         device = condition["bev"].device
         from flux3.sampling import timesteps
 
-        schedule = timesteps(self.cfg.sampler_steps, 16.0).to(device)
-        # Sample contiguous windows from the actual Euler schedule. A detached prefix
-        # exposes the trainable suffix to memory that has already received observations.
-        start, prefix = torch.stack(
-            (
-                torch.randint(
-                    0,
-                    self.cfg.sampler_steps
-                    - self.cfg.burn_in_steps
-                    - self.cfg.unroll_steps
-                    + 1,
-                    (),
-                    device=device,
-                    generator=generator,
-                ),
-                torch.randint(
-                    0,
-                    self.cfg.burn_in_steps + 1,
-                    (),
-                    device=device,
-                    generator=generator,
-                ),
-            )
-        ).tolist()
+        schedule = timesteps(self.cfg.sampler_steps, self.sampler_shift).to(device)
+        start, prefix = sample_rollout(self.cfg, generator, device)
         t = schedule[start]
         holdout = (
             torch.rand((), device=device, generator=generator)
@@ -116,7 +135,20 @@ class CanonicalSystem(nn.Module):
                 t,
                 write_views=writers,
             )
-            with torch.set_grad_enabled(torch.is_grad_enabled() and step >= prefix):
+            # Avoid storing no-grad casts of trainable weights in the suffix's autocast cache.
+            prefix_autocast = (
+                torch.autocast(
+                    device.type,
+                    enabled=torch.is_autocast_enabled(device.type),
+                    cache_enabled=False,
+                )
+                if step < prefix
+                else nullcontext()
+            )
+            with (
+                torch.set_grad_enabled(torch.is_grad_enabled() and step >= prefix),
+                prefix_autocast,
+            ):
                 velocity, states, aux = self.dit(packed, context)
                 state = states[0]
                 diagnostic = aux[-1][0]
@@ -178,7 +210,12 @@ class CanonicalSystem(nn.Module):
             }
             losses.update(
                 self.criterion.appearance(
-                    diagnostic, supervision, pred, mapping, held_out=held_out
+                    diagnostic,
+                    supervision,
+                    pred,
+                    mapping,
+                    held_out=held_out,
+                    observations=tuple(block[0]["features"] for block in aux),
                 )
             )
             gt = supervision["depth_linear"]

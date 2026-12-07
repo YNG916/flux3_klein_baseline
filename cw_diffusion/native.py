@@ -16,6 +16,9 @@ class SceneContext:
     target_hw: tuple
     sigma: torch.Tensor  # scalar or [B]
     write_views: tuple | None = None
+    enable_read: bool = True
+    enable_appearance: bool = True
+    enable_geometry: bool = True
 
 
 class CanonicalDiT(nn.Module):
@@ -62,7 +65,7 @@ class CanonicalDiT(nn.Module):
         freqs = {m: rope_embed(ids[m][None]) for m in MODES}
 
         def blockrun(block, x, freq, bounds, mod):
-            if self.training and self.cfg.checkpoint_blocks:
+            if self.training and self.cfg.checkpoint_blocks and torch.is_grad_enabled():
                 return checkpoint(block, x, freq, bounds, mod, use_reentrant=False)
             return block(x, freq, bounds, mod)
 
@@ -133,7 +136,10 @@ class CanonicalDiT(nn.Module):
                             sigma.float(),
                             self.updater,
                             write_views=context.write_views,
-                            refine_geometry=index
+                            enable_read=context.enable_read,
+                            enable_appearance=context.enable_appearance,
+                            refine_geometry=context.enable_geometry
+                            and index
                             == self.cfg.injection_blocks[
                                 max(0, len(self.cfg.injection_blocks) - 2)
                             ],

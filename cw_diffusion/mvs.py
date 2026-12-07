@@ -7,6 +7,10 @@ import torch.nn.functional as F
 from .geometry import pixel_rays, transform, project, sample_map
 
 
+def depth_planes(near, far, bins, device):
+    return torch.linspace(math.log(near), math.log(far), bins, device=device).exp()
+
+
 class NoiseAwareMVS(nn.Module):
     def __init__(self, cfg):
         super().__init__()
@@ -33,22 +37,13 @@ class NoiseAwareMVS(nn.Module):
             local = depth.clamp_min(self.cfg.near)[None] * torch.exp(
                 offsets[:, None, None] * (0.15 + 1 - certainty[None])
             )
-            global_depth = torch.exp(
-                torch.linspace(
-                    math.log(self.cfg.near),
-                    math.log(self.cfg.far),
-                    D,
-                    device=features.device,
-                )
-            )[:, None, None].expand(D, h, w)
-            anchor = torch.cat(
-                (
-                    local,
-                    global_depth[:: max(1, D // max(1, global_count))][:global_count],
-                ),
-                dim=0,
+            global_depth = depth_planes(self.cfg.near, self.cfg.far, D, features.device)
+            broad = depth_planes(
+                self.cfg.near, self.cfg.far, global_count, features.device
             )
-            candidates = torch.where(alpha[None] > 0.05, anchor, global_depth).clamp(
+            all_planes = global_depth[:, None, None].expand(D, h, w)
+            anchor = torch.cat((local, broad[:, None, None].expand(global_count, h, w)))
+            candidates = torch.where(alpha[None] > 0.05, anchor, all_planes).clamp(
                 self.cfg.near, self.cfg.far
             )
             rays = pixel_rays(K[i], h, w)

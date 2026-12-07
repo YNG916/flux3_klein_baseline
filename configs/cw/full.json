@@ -30,7 +30,24 @@
     "geometry_ridge": 0.05,
     "burn_in_steps": 4,
     "sampler_steps": 50,
-    "held_out_probability": 0.5
+    "held_out_probability": 0.5,
+    "rollout_mix": [
+      [
+        0,
+        4,
+        90
+      ],
+      [
+        5,
+        12,
+        9
+      ],
+      [
+        24,
+        32,
+        1
+      ]
+    ]
   },
   "training": {
     "stage": "joint",

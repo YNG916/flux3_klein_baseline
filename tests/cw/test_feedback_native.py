@@ -1,5 +1,6 @@
 from unittest.mock import patch
 import torch
+from dataclasses import replace
 from cw_diffusion.config import WorldConfig
 from cw_diffusion.world import WorldState, WorldEncoder
 from cw_diffusion.rendering import GaussianWorld
@@ -172,3 +173,16 @@ def test_real_native_zero_adapter_equivalence_and_checkpoint_gradient():
         assert model.feedback["0"].out.weight.grad.abs().sum() > 0
         assert model.feedback["2"].out.weight.grad.abs().sum() > 0
         assert len(states) == 1 and len(aux) == 2
+
+        model.eval()
+        with torch.no_grad():
+            for block in model.feedback.values():
+                block.out.weight.normal_(std=0.1)
+            off, _, aux = model(packed, replace(context, enable_read=False))
+            torch.testing.assert_close(off, baseline, atol=0, rtol=0)
+            assert all(x[0]["max_effective_read_ratio"] == 0 for x in aux)
+            readonly, readonly_state, _ = model(
+                packed, replace(context, write_views=())
+            )
+            assert readonly_state[0] is context.states[0]
+            assert not torch.equal(readonly, baseline)

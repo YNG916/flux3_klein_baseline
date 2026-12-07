@@ -1,9 +1,9 @@
 """Four-GPU coupled training with exact frame sampling, accumulation and full-state recovery."""
 
-import math, json, time, signal
+import json, time, signal
 from pathlib import Path
 import torch
-from flux_mvwd.common import read_json, write_json, digest, file_hash
+from flux_mvwd.common import read_json, write_json, digest
 from flux_mvwd.training_state import epoch_indices
 from .config import WorldConfig
 from .system import CanonicalSystem
@@ -12,8 +12,7 @@ from .checkpoint import (
     save_checkpoint,
     load_checkpoint,
     load_model,
-    source_identity,
-    environment_identity,
+    training_contract,
 )
 
 
@@ -30,7 +29,9 @@ def build_system(p, c, device):
     )
     if c["training"]["stage"] != "joint":
         backbone.requires_grad_(False)
-    model = CanonicalSystem(backbone, WorldConfig(**c["world"])).to(device)
+    model = CanonicalSystem(
+        backbone, WorldConfig(**c["world"]), sampler_shift=base["inference"]["shift"]
+    ).to(device)
     if c["training"]["stage"] == "fusion":
         model.world.requires_grad_(False)
     return model
@@ -60,8 +61,20 @@ def optimizer_groups(model, settings):
     return result
 
 
+def distributed_stop_requested(accelerator, interrupted, stop_file):
+    local = interrupted or (stop_file is not None and stop_file.exists())
+    flag = torch.tensor(int(local), device=accelerator.device)
+    return bool(accelerator.reduce(flag, reduction="sum").item())
+
+
 def train(
-    experiment, name, resume=None, initialize_from=None, max_updates=None, stop_at=None
+    experiment,
+    name,
+    resume=None,
+    initialize_from=None,
+    max_updates=None,
+    stop_at=None,
+    stop_file=None,
 ):
     from accelerate import Accelerator
     from accelerate.utils import DistributedDataParallelKwargs, set_seed
@@ -95,25 +108,8 @@ def train(
         raise ValueError(
             "Formal method training requires complete train and val caches"
         )
-    per_epoch = (
-        math.ceil(len(dataset) / (acc.num_processes * accum))
-        * acc.num_processes
-        * accum
-    )
-    updates = per_epoch // (acc.num_processes * accum)
-    budget = max_updates or settings["epochs"] * updates
-    contract = {
-        "sources": source_identity(),
-        "environment": environment_identity(),
-        "config_sha256": file_hash(p / "config.json"),
-        "train_cache_sha256": file_hash(dataset.root / "manifest.json"),
-        "val_cache_sha256": file_hash(val.root / "manifest.json"),
-        "world_size": acc.num_processes,
-        "accumulation": accum,
-        "groups": len(dataset),
-        "padded_groups": per_epoch,
-        "target_updates": budget,
-    }
+    contract = training_contract(p, settings, dataset, val, max_updates)
+    budget = contract["target_updates"]
     if stop_at is not None and not 0 < stop_at < budget:
         raise ValueError(
             "Bounded pilot stop must be inside the declared full trajectory"
@@ -138,6 +134,8 @@ def train(
         settings["seed"] + acc.process_index
     )
     progress = {"step": 0, "epoch": 0, "cursor": 0, "global_groups_seen": 0}
+    if resume and initialize_from:
+        raise ValueError("Choose exact resume or weight initialization")
     if resume:
         progress = load_checkpoint(
             resume, model, optimizer, contract, acc.process_index, device, generator
@@ -145,28 +143,36 @@ def train(
     model, optimizer = acc.prepare(model, optimizer)
     write_json(output / f"contract_rank_{acc.process_index:04d}.json", contract)
     stop = [False]
+    stop_file = Path(stop_file) if stop_file is not None else None
+
+    def stop_requested():
+        stop[0] = distributed_stop_requested(acc, stop[0], stop_file)
+        return stop[0]
 
     def interrupt(*_):
         stop[0] = True
 
     old = {s: signal.signal(s, interrupt) for s in [signal.SIGINT, signal.SIGTERM]}
     started = time.monotonic()
-    last_saved = -1
 
     def save(label):
-        nonlocal last_saved
         save_checkpoint(
             output / label, model, optimizer, progress, contract, acc, generator
         )
-        last_saved = progress["step"]
 
     def validate():
         raw = acc.unwrap_model(model)
         raw.eval()
-        values = []
-        # Fixed per-group RNG makes the validation probe independent of resume and rank order.
+        result = torch.zeros(2, dtype=torch.float64, device=device)
+        # All ranks poll on the same boundaries, including a padded final round.
         with torch.no_grad():
-            for i in range(acc.process_index, len(val), acc.num_processes):
+            for offset in range(0, len(val), acc.num_processes):
+                if offset % (8 * acc.num_processes) == 0 and stop_requested():
+                    raw.train()
+                    return
+                i = offset + acc.process_index
+                if i >= len(val):
+                    continue
                 sample = move(val[i], device)
                 g = torch.Generator(device=device).manual_seed(
                     int(digest([137, i])[:15], 16)
@@ -180,13 +186,13 @@ def train(
                         g,
                         settings["stage"],
                     )
-                values.append(loss.detach())
-        result = torch.tensor(
-            [sum(float(x) for x in values), len(values)],
-            device=device,
-            dtype=torch.float64,
-        )
+                result[0] += loss.detach()
+                result[1] += 1
         result = acc.reduce(result, reduction="sum")
+        if not torch.isfinite(result).all():
+            raise FloatingPointError(
+                f"Nonfinite full validation at saved step {progress['step']}"
+            )
         if acc.is_main_process:
             with (output / "validation.jsonl").open("a") as stream:
                 stream.write(
@@ -202,6 +208,7 @@ def train(
                 )
         raw.train()
 
+    stop_requested()
     while progress["step"] < budget and not stop[0]:
         order = epoch_indices(
             len(dataset), settings["seed"], progress["epoch"], acc.num_processes, accum
@@ -225,6 +232,7 @@ def train(
             collate_fn=lambda x: x,
             **({"prefetch_factor": 2} if settings["workers"] else {}),
         )
+        group_losses = []
         for batch in loader:
             sample = move(batch[0], device)
             for param_group in optimizer.param_groups:
@@ -243,11 +251,19 @@ def train(
                         generator,
                         settings["stage"],
                     )
-                if not torch.isfinite(loss):
-                    raise FloatingPointError("Nonfinite method loss")
+                group_losses.append(loss.detach())
                 acc.backward(loss)
                 if acc.sync_gradients:
-                    acc.clip_grad_norm_(params, 1.0)
+                    reduced = acc.reduce(
+                        torch.stack(group_losses).mean(), reduction="mean"
+                    )
+                    gradient_norm = acc.clip_grad_norm_(params, 1.0)
+                    if not bool(
+                        torch.isfinite(reduced) & torch.isfinite(gradient_norm)
+                    ):
+                        raise FloatingPointError(
+                            f"Nonfinite method loss or gradient before optimizer update {progress['step'] + 1}"
+                        )
                 optimizer.step()
                 optimizer.zero_grad()
             progress["cursor"] += 1
@@ -257,27 +273,36 @@ def train(
                 if progress["cursor"] == len(local):
                     progress["epoch"] += 1
                     progress["cursor"] = 0
-                reduced = acc.reduce(loss.detach(), reduction="mean")
+                group_losses.clear()
                 if acc.is_main_process:
                     row = {
                         **progress,
                         "loss": float(reduced),
+                        "gradient_norm": float(gradient_norm),
                         "elapsed_seconds": time.monotonic() - started,
                         "peak_allocated_gib": torch.cuda.max_memory_allocated(device)
                         / 2**30,
-                        "losses": {k: float(v.detach()) for k, v in parts.items()},
+                        "rank0_last_microbatch_losses": {
+                            k: float(v.detach()) for k, v in parts.items()
+                        },
                     }
                     with (output / "loss.jsonl").open("a") as stream:
                         stream.write(json.dumps(row) + "\n")
                     print(row, flush=True)
-                if progress["step"] % settings["checkpoint_every"] == 0:
-                    save(f"step_{progress['step']:08d}")
-                if progress["cursor"] == 0 and settings.get(
-                    "validate_each_epoch", True
-                ):
-                    validate()
                 if stop_at is not None and progress["step"] >= stop_at:
                     stop[0] = True
+                if stop_requested():
+                    break
+                validate_epoch = progress["cursor"] == 0 and settings.get(
+                    "validate_each_epoch", True
+                )
+                if (
+                    validate_epoch
+                    or progress["step"] % settings["checkpoint_every"] == 0
+                ):
+                    save(f"step_{progress['step']:08d}")
+                if validate_epoch:
+                    validate()
                 if stop[0] or progress["step"] >= budget:
                     break
         del loader

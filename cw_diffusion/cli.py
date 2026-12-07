@@ -44,6 +44,9 @@ def main():
     a.add_argument("--initialize-from")
     a.add_argument("--max-updates", type=int)
     a.add_argument(
+        "--stop-file", type=Path, help="Poll for coordinated checkpoint shutdown"
+    )
+    a.add_argument(
         "--stop-at",
         type=int,
         help="Save an interrupted checkpoint without changing the full budget",
@@ -64,6 +67,19 @@ def main():
         help="Existing same-experiment generation directory; keep completed synchronous frames",
     )
     a.add_argument("--max-episodes", type=int)
+    a.add_argument(
+        "--world-mode",
+        default="full",
+        choices=(
+            "full",
+            "no-feedback",
+            "read-only",
+            "freeze-appearance",
+            "no-geometry",
+        ),
+        help="Same-checkpoint intervention, recorded in prediction provenance",
+    )
+    a.add_argument("--held-out-robot", type=int, choices=(0, 1, 2))
     a = sub.add_parser(
         "review", help="CPU GT/BEV comparisons, after completed generation"
     )
@@ -180,6 +196,7 @@ def main():
                 args.initialize_from,
                 args.max_updates,
                 args.stop_at,
+                args.stop_file,
             )
         elif args.command == "infer":
             from .inference import infer
@@ -193,6 +210,8 @@ def main():
                 args.max_episodes,
                 args.resume_predictions,
                 args.selection,
+                args.world_mode,
+                args.held_out_robot,
             )
         elif args.command == "review":
             from tools.visualizations import export_comparisons

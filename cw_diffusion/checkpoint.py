@@ -1,5 +1,6 @@
 """Atomic, complete-state method checkpoints, independently fingerprinted from baseline."""
 
+import math
 from pathlib import Path
 import torch
 from flux_mvwd.common import file_hash, write_json, read_json
@@ -39,6 +40,33 @@ def environment_identity():
         except m.PackageNotFoundError:
             versions[name] = None
     return versions
+
+
+def training_contract(experiment_root, settings, train, val, target_updates=None):
+    """Derive the same exact contract in CPU preflight and each training rank."""
+    world_size, accumulation = settings["world_size"], settings["accumulation"]
+    groups_per_update = world_size * accumulation
+    groups = len(train)
+    updates_per_epoch = math.ceil(groups / groups_per_update)
+    if updates_per_epoch <= 0 or len(val) <= 0:
+        raise ValueError("Nonempty train and validation splits are required")
+    if target_updates is not None and target_updates <= 0:
+        raise ValueError("Update limit must be positive")
+    return {
+        "sources": source_identity(),
+        "environment": environment_identity(),
+        "experiment_manifest_sha256": file_hash(experiment_root / "manifest.json"),
+        "config_sha256": file_hash(experiment_root / "config.json"),
+        "train_cache_sha256": file_hash(train.root / "manifest.json"),
+        "val_cache_sha256": file_hash(val.root / "manifest.json"),
+        "world_size": world_size,
+        "accumulation": accumulation,
+        "groups": groups,
+        "padded_groups": updates_per_epoch * groups_per_update,
+        "target_updates": target_updates
+        if target_updates is not None
+        else settings["epochs"] * updates_per_epoch,
+    }
 
 
 def trainable_state(model):
