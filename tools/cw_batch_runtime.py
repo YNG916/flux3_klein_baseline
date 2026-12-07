@@ -43,6 +43,22 @@ def verify_checkpoint(path, contract):
     return m
 
 
+def acceptance_matches(report, manifest, config):
+    return (
+        report.get("complete") is True
+        and report.get("world_size") == config["training"]["world_size"]
+        and report.get("sources") == manifest["sources"]
+        and report.get("environment") == manifest["environment"]
+        and report.get("config_sha256") == manifest.get("recipe_sha256")
+        and report.get("renderer_oracle", {}).get(
+            "sparse_render_alpha_and_feature_parity"
+        )
+        and report.get("dense_renderer", {}).get("complete")
+        and report.get("zero_adapter_max_velocity_error") == 0
+        and report.get("ddp_max_gradient_norm_difference", float("inf")) <= 1e-6
+    )
+
+
 def create_plan(
     experiment,
     attempt,
@@ -60,18 +76,8 @@ def create_plan(
     p, c = config_at(experiment)
     if acceptance is not None:
         acceptance = Path(acceptance).resolve()
-        report = read_json(acceptance)
-        experiment_manifest = read_json(p / "manifest.json")
-        if not (
-            report["complete"]
-            and report["world_size"] == c["training"]["world_size"]
-            and report["sources"] == experiment_manifest["sources"]
-            and report["environment"] == experiment_manifest["environment"]
-            and report["config_sha256"] == experiment_manifest["recipe_sha256"]
-            and report["renderer_oracle"]["sparse_render_alpha_and_feature_parity"]
-            and report["dense_renderer"]["complete"]
-            and report["zero_adapter_max_velocity_error"] == 0
-            and report["ddp_max_gradient_norm_difference"] <= 1e-6
+        if not acceptance_matches(
+            read_json(acceptance), read_json(p / "manifest.json"), c
         ):
             raise ValueError("Four-GPU acceptance differs from the frozen recipe")
     caches = {s: open_group_cache(p, c, s) for s in ("train", "val")}

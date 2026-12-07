@@ -36,6 +36,10 @@ if [[ "${1:-}" == "cw" ]]; then
     fi
     export MAX_JOBS="${MAX_JOBS:-8}"
     export TORCH_EXTENSIONS_DIR="$workspace_root/cache/torch_extensions/cw-diffusion"
+    if [[ "${1:-}" == "run" ]]; then
+        shift
+        exec "$task_python" -m tools.cw_run "$@"
+    fi
     if [[ "${1:-}" == "milestones" ]]; then
         shift
         exec "$task_python" -m tools.cw_milestones "$@"

@@ -1,6 +1,6 @@
 > **方法开发分支：Canonical World Diffusion**
 
-Current method branch: [Canonical World Diffusion v2](docs/cw/V2.md).
+当前方法见 [Canonical World Diffusion v2](docs/cw/V2.md)。实验启动、续跑和评估入口见 [CW v2 实验运行手册](docs/cw/RUNBOOK.md)。
 >
 > 当前分支在已完成的 FLUX baseline 上增加完整的共享世界方法。使用 `./mvwd cw …`；架构、监督边界、独立环境、GPU 验收和训练/续跑命令见 [方法开发说明](docs/cw/README.md)，已验证范围见 [开发状态](docs/cw/STATUS.md)。
 > 原 baseline 的正式结果保持独立；新方法已通过真实单卡／四卡 H100 前后向验收，尚未开始正式训练或验证质量提升。

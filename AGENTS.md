@@ -17,3 +17,5 @@
 - GT labels/boxes/object states may reach data preparation and loss functions only. Inference accepts RGB BEV and authorized robot/camera states; do not use test instance/semantic/height/occupancy or scene object state as conditions.
 - Preserve native Euler/CFG, zero reference/text timesteps, independent image seeds, separate CFG memory histories and explicit target token offsets.
 - Do not claim best architecture, H100 fit, real GPU correctness or image-quality gains from CPU tiny-DiT tests. GPU validation and long experiments still require explicit authorization.
+
+- Run authorized CW v2 experiments in detached tmux on the supplied interactive allocation through `./mvwd cw run start JOB EXPERIMENT`. Keep commands in `docs/cw/RUNBOOK.md` and launch, resume and evaluation receipts under the same experiment. Use the status and logs commands for short checks.
